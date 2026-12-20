@@ -37,6 +37,7 @@ def apply(state: State, route, caller: Caller, target, data: dict) -> tuple:
     except ApiError as refusal:
         return refusal.status, refusal.body()
     state.day = max(state.day, data["day"])
+    state.version += 1
     return status, body
 
 

@@ -52,6 +52,8 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.plans = {}
         self.answers = {}          # (caller, idempotency key) -> (path, body text, status, body)
         self.safe = {}             # advisory id -> (release count, versions outside its ranges)
+        self.version = 0           # rises with every change, so that a summary can be reused
+        self.summed = None         # (version, summary)
 
     @classmethod
     def from_reset(cls, body: dict) -> "State":
@@ -186,6 +188,12 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def summary(self) -> dict:
         """The fleet as of the highest accepted day."""
+        if self.summed is None or self.summed[0] != self.version:
+            self.summed = (self.version, self.count())
+        return self.summed[1]
+
+    def count(self) -> dict:
+        """Count and weigh the open exposures."""
         counts = {"open_exposures": 0, "overdue": 0, "exploited_open": 0, "risk": 0}
         for deployment_id, open_ones in self.exposed.items():
             criticality = self.deployments[deployment_id].criticality
