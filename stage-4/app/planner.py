@@ -235,10 +235,12 @@ class Search:
         while True:
             self.cut = False
             found = self.grow({pkg: key}, choices)
-            if found is not None or not self.cut or self.forced:
+            if found is not None or self.forced:
                 return found
             if self.spent:
                 return None if self.timed else self.descend({pkg: key})
+            if not self.cut:
+                return None
             choices += 1
 
     def descend(self, extra: dict):

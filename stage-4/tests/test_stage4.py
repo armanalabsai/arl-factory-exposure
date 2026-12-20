@@ -1,5 +1,6 @@
 """Stage 4: amendments and withdrawals, exploits found late, late scans, reading what was known,
 accepted risk and upgrades from stage 3."""
+import random
 import unittest
 from unittest import mock
 
@@ -616,6 +617,67 @@ class CoupledChains(unittest.TestCase):
 
     def test_a_long_chain(self):
         self.closes(40, 3)
+
+
+class CoupledSwitches(unittest.TestCase):
+    """Closing the exposure moves libz, each of L packages to one of W newer releases, and the
+    switch packages those releases ask for: one release of each package fits one assignment of
+    the switches, the others do not (a search that gives up when its steps run out, before it
+    has tried the ways a choice leaves, closes nothing although many sets close the exposure)."""
+
+    def plan(self, count, width, switches, seed):
+        rnd = random.Random(seed)
+        api = Client()
+        api.reset({"teams": [{"team_id": "t1", "token": "tok-t1"}],
+                   "deployments": [{"deployment_id": "d1", "team_id": "t1", "criticality": 5,
+                                    "windows": [0, 1, 2, 3, 4, 5, 6]}],
+                   "feed_token": "feed", "scanner_token": "scanner", "ops_token": "ops"})
+
+        def release(package, version, needs=()):
+            body = {"package": package, "version": version, "day": 0}
+            if needs:
+                body["requires"] = [{"package": name, "range": {"introduced": low, "fixed": high}}
+                                    for name, low, high in needs]
+            self.assertEqual(api.post("/releases", "feed", body)[0], 201)
+        release("libz", "1.0.0")
+        release("libz", "2.0.0")
+        for number in range(switches):
+            for version in range(1, 6):
+                release(f"s{number}", f"{version}.0.0")
+        planted = {number: rnd.randint(2, 5) for number in range(switches)}
+        for number in range(1, count + 1):
+            release(f"m{number}", "1.0.0", [("libz", "1.0.0", "2.0.0")])
+            good = rnd.randint(2, 1 + width)
+            for later in range(2, 2 + width):
+                needs = [("libz", "2.0.0", "3.0.0")]
+                for number_s in rnd.sample(range(switches), min(switches, rnd.randint(1, 2))):
+                    version = planted[number_s] if later == good else rnd.randint(2, 5)
+                    needs.append((f"s{number_s}", f"{version}.0.0", f"{version + 1}.0.0"))
+                release(f"m{number}", f"{later}.0.0", needs)
+        running = {"libz": "1.0.0", **{f"s{number}": "1.0.0" for number in range(switches)},
+                   **{f"m{number}": "1.0.0" for number in range(1, count + 1)}}
+        api.post("/deployments/d1/scans", "scanner", {"day": 1, "packages": [
+            {"package": name, "version": version} for name, version in running.items()]})
+        self.assertEqual(api.post("/advisories", "feed", {
+            "advisory_id": "A1", "package": "libz", "severity": 90, "likelihood": 10,
+            "ranges": [{"introduced": None, "fixed": "2.0.0"}], "day": 2})[0], 201)
+        status, body = api.post("/plans", "ops", {"day": 3, "slots": count + switches + 2})
+        self.assertEqual(status, 201, body)
+        return {one["package"] for one in body["plan"]["upgrades"]}
+
+    def test_five_packages_of_six_releases_and_five_switches(self):
+        self.assertIn("libz", self.plan(5, 6, 5, 6))
+
+    def test_six_packages_and_four_switches(self):
+        self.assertIn("libz", self.plan(6, 6, 4, 4))
+
+    def test_eight_packages_of_three_releases_and_four_switches(self):
+        self.assertIn("libz", self.plan(8, 3, 4, 17))
+
+    def test_the_same_with_no_time_at_all(self):
+        with mock.patch.object(planner, "ORDER_SECONDS", -1.0), \
+                mock.patch.object(planner, "LAST_SECONDS", -1.0):
+            self.assertIn("libz", self.plan(5, 6, 5, 6))
 
 
 class PrunedCompletion(unittest.TestCase):
