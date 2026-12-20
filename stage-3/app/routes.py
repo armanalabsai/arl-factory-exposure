@@ -29,13 +29,21 @@ def advisory_view(advisory: Advisory) -> dict:
             "exploited_day": advisory.exploited_day}
 
 
-def deployment_view(deployment) -> dict:
-    """A deployment as the API shows it."""
+def deployment_view(deployment, as_of: int = None) -> dict:
+    """A deployment as the API shows it, as it stood at the end of `as_of` when that is given
+    and an earlier day than the highest accepted."""
+    if as_of is None:
+        criticality, windows, scan = deployment.criticality, deployment.windows, \
+            deployment.scans[-1] if deployment.scans else None
+    else:
+        _, criticality, windows = deployment.settings_at(as_of)
+        scan = deployment.scan_at(as_of)
+    packages = scan.packages if scan else {}
     return {"deployment_id": deployment.deployment_id, "team_id": deployment.team_id,
-            "criticality": deployment.criticality, "windows": deployment.windows,
+            "criticality": criticality, "windows": windows,
             "packages": [{"ecosystem": pkg[0], "package": pkg[1], "version": version[1]}
-                         for pkg, version in sorted(deployment.packages.items())],
-            "last_scan_day": deployment.last_scan_day}
+                         for pkg, version in sorted(packages.items())],
+            "last_scan_day": scan.day if scan else None}
 
 
 def nothing(*_):
@@ -48,26 +56,35 @@ def no_input(_):
 
 # --- feed ------------------------------------------------------------------------------
 
-def check_release(body):
-    """POST /releases."""
-    rules.require_fields(body, ("package", "version", "day"), ("ecosystem",))
+def check_version_named(body, optional: tuple = ()):
+    """A body naming a version of a package, as a release or a yank does."""
+    rules.require_fields(body, ("package", "version", "day"), ("ecosystem", *optional))
     ecosystem = rules.require_ecosystem(body)
     return {"pkg": (ecosystem, rules.require_name(body["package"])),
             "version": rules.require_version(body["version"], ecosystem),
             "day": rules.require_day(body["day"])}
 
 
+def check_release(body):
+    """POST /releases."""
+    data = check_version_named(body, ("requires",))
+    ecosystem, own = data["pkg"]
+    data["requires"] = rules.parse_requires(body.get("requires", []), ecosystem, own)
+    data["raw_requires"] = body.get("requires", [])
+    return data
+
+
 def run_release(state, _caller, _target, data):
     """Record a release."""
     (key, text), pkg = data["version"], data["pkg"]
-    state.release(pkg, key, text)
+    state.release(pkg, key, text, data["requires"])
     return 201, {"release": {"ecosystem": pkg[0], "package": pkg[1], "version": text,
-                             "day": data["day"]}}
+                             "day": data["day"], "requires": data["raw_requires"]}}
 
 
 def check_yank(body):
     """POST /yanks."""
-    return check_release(body)
+    return check_version_named(body)
 
 
 def run_yank(state, _caller, _target, data):
@@ -188,16 +205,22 @@ def check_change(body):
     return data
 
 
-def run_change(_state, _caller, target, data):
+def run_change(state, _caller, target, data):
     """Give a deployment new criticality or windows."""
-    target.criticality = data.get("criticality", target.criticality)
-    target.windows = data.get("windows", target.windows)
+    state.change(target, data["day"], data.get("criticality"), data.get("windows"))
     return 200, {"deployment": deployment_view(target)}
 
 
-def run_read_deployment(_state, _caller, target, _data):
+def check_as_of_only(query):
+    """The `as_of` of a read that takes no other parameter."""
+    return {"as_of": parse_as_of(query)}
+
+
+def run_read_deployment(state, _caller, target, data):
     """GET /deployments/{id}."""
-    return 200, {"deployment": deployment_view(target)}
+    state.check_as_of(data["as_of"])
+    past = data["as_of"] is not None and data["as_of"] < state.day
+    return 200, {"deployment": deployment_view(target, data["as_of"] if past else None)}
 
 
 # --- exposures, plans, summary -------------------------------------------------------------
@@ -210,6 +233,15 @@ def one_value(query: dict, name: str):
     if len(values) != 1:
         raise invalid(f"{name} is given more than once")
     return values[0]
+
+
+def parse_as_of(query: dict):
+    """The `as_of` of a read: a day as digits, or None when it is absent."""
+    as_of = one_value(query, "as_of")
+    if as_of is not None and not (as_of.isascii() and as_of.isdigit()
+                                  and str(int(as_of)) == as_of):
+        raise invalid("as_of is a day")
+    return None if as_of is None else int(as_of)
 
 
 def bind_exposures(state, caller, _ids, query):
@@ -234,12 +266,15 @@ def check_exposures(query):
             rules.IDENT.fullmatch(part) for part in parts)):
         raise invalid("after is <deployment_id>/<advisory_id>")
     return {"limit": 100 if limit is None else int(limit),
-            "after": None if parts is None else tuple(parts), "ecosystem": ecosystem}
+            "after": None if parts is None else tuple(parts), "ecosystem": ecosystem,
+            "as_of": parse_as_of(query)}
 
 
 def run_exposures(state, _caller, target, data):
     """GET /exposures."""
-    rows, more = state.page(target, data["after"], data["limit"], data["ecosystem"])
+    state.check_as_of(data["as_of"])
+    rows, more = state.page(target, data["after"], data["limit"], data["ecosystem"],
+                            data["as_of"])
     return 200, {"exposures": rows, "has_more": more}
 
 
@@ -267,9 +302,10 @@ def restore_plan(state, _caller, _target, data, answer):
     return 201, answer
 
 
-def run_summary(state, _caller, _target, _data):
+def run_summary(state, _caller, _target, data):
     """GET /summary."""
-    return 200, state.summary()
+    state.check_as_of(data["as_of"])
+    return 200, state.summary(data["as_of"])
 
 
 # --- tokens ----------------------------------------------------------------------------
@@ -308,13 +344,13 @@ ROUTES = (
           run_flag, True),
     Route("POST", ("deployments", "{id}", "scans"), ("scanner",), bind_deployment, check_scan,
           run_scan, True),
-    Route("GET", ("deployments", "{id}"), ("ops", "team"), bind_deployment, no_input,
+    Route("GET", ("deployments", "{id}"), ("ops", "team"), bind_deployment, check_as_of_only,
           run_read_deployment),
     Route("POST", ("deployments", "{id}", "changes"), ("ops",), bind_deployment, check_change,
           run_change, True),
     Route("GET", ("exposures",), ("ops", "team"), bind_exposures, check_exposures, run_exposures),
     Route("POST", ("plans",), ("ops",), nothing, check_plan, run_plan, True, restore_plan),
-    Route("GET", ("summary",), ("ops",), nothing, no_input, run_summary),
+    Route("GET", ("summary",), ("ops",), nothing, check_as_of_only, run_summary),
     Route("POST", ("tokens",), ("ops",), nothing, check_token, run_token, True),
     Route("POST", ("yanks",), ("feed",), nothing, check_yank, run_yank, True),
     Route("POST", ("freezes",), ("team", "ops"), nothing, check_freeze, run_freeze, True),

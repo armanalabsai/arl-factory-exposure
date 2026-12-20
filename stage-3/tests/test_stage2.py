@@ -110,7 +110,8 @@ class Ecosystems(Base):
         self.assertEqual(self.api.post("/releases", "feed", {
             "ecosystem": "heron", "package": "libz", "version": "2.1.0", "day": 0},
             key="k")[1], {"release": {"ecosystem": "heron", "package": "libz",
-                                      "version": "2.1.0", "day": 0}})
+                                      "version": "2.1.0", "day": 0,
+                                      "requires": []}})
         self.advise("A1", "heron", "libz", "2.1.0")
         advisory = self.api.get("/advisories/A1")[1]["advisory"]
         self.assertEqual((advisory["ecosystem"], advisory["ranges"][0]["fixed"]),

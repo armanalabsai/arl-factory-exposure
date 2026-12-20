@@ -10,6 +10,7 @@ IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 FIX_BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 EXPLOITED_FACTOR = 10
 OVERDUE_FACTOR = 5
+MOST_REQUIRES = 10
 
 
 def is_int(value) -> bool:
@@ -86,21 +87,39 @@ def require_criticality(value) -> int:
     return require_int(value, "criticality", 1, 5)
 
 
+def parse_range(one, ecosystem: str) -> tuple:
+    """One range as an (introduced, fixed) pair of version keys or None."""
+    require_fields(one, ("introduced", "fixed"), what="range")
+    introduced = None if one["introduced"] is None else \
+        require_version(one["introduced"], ecosystem, "introduced")[0]
+    fixed = None if one["fixed"] is None else \
+        require_version(one["fixed"], ecosystem, "fixed")[0]
+    if introduced is not None and fixed is not None and not introduced < fixed:
+        raise invalid("introduced must be older than fixed")
+    return introduced, fixed
+
+
 def parse_ranges(ranges, ecosystem: str) -> list:
     """The ranges of an advisory as (introduced, fixed) pairs of version keys or None."""
     if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
         raise invalid("ranges holds 1 to 10 ranges")
-    parsed = []
-    for one in ranges:
-        require_fields(one, ("introduced", "fixed"), what="range")
-        introduced = None if one["introduced"] is None else \
-            require_version(one["introduced"], ecosystem, "introduced")[0]
-        fixed = None if one["fixed"] is None else \
-            require_version(one["fixed"], ecosystem, "fixed")[0]
-        if introduced is not None and fixed is not None and not introduced < fixed:
-            raise invalid("introduced must be older than fixed")
-        parsed.append((introduced, fixed))
-    return parsed
+    return [parse_range(one, ecosystem) for one in ranges]
+
+
+def parse_requires(requires, ecosystem: str, own: str) -> tuple:
+    """The `requires` of a release as ((package, (introduced, fixed)), ...), the package named
+    as (ecosystem, name)."""
+    if not isinstance(requires, list) or len(requires) > MOST_REQUIRES:
+        raise invalid(f"requires holds up to {MOST_REQUIRES} requirements")
+    parsed, named = [], set()
+    for one in requires:
+        require_fields(one, ("package", "range"), what="requirement")
+        name = require_name(one["package"])
+        if name == own or name in named:
+            raise invalid("a requirement names another package, once")
+        named.add(name)
+        parsed.append(((ecosystem, name), parse_range(one["range"], ecosystem)))
+    return tuple(parsed)
 
 
 def inside(version, ranges: list) -> bool:

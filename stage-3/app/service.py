@@ -59,6 +59,9 @@ def replay(records: list, strict: bool) -> State:
         if record["kind"] == "reset":
             state = State.from_reset(check_reset(record["body"]))
             continue
+        if record["kind"] == "floor":
+            state.floor = record["day"]
+            continue
         state.answers[(record["caller"], record["key"])] = (
             record["path"], canonical(record["body"]), record["status"], record["resp"])
         if record["status"] in (200, 201):
@@ -166,11 +169,14 @@ class Service:
             records = [record]
             state = State.from_reset(record["body"])
         else:
-            records = check_document(body)
+            records, older = check_document(body)
             try:
                 state = replay(records, strict=True)
             except Exception as bad:  # pylint: disable=broad-except
                 raise invalid("the document does not replay") from bad
+            if older:       # the days an earlier stage's service exported are not to be read past
+                state.floor = state.day
+                records = [*records, {"kind": "floor", "day": state.day}]
         self.store.replace(records)
         self.records, self.state = list(records), state
         return 204, None

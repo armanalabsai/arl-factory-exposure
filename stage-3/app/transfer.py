@@ -5,8 +5,8 @@ import json
 from . import rules
 from .errors import invalid
 
-FORMAT = "exposure-service/2"
-FORMATS = ("exposure-service/1", FORMAT)   # a stage-1 service's export is taken over too
+FORMAT = "exposure-service/3"
+OLDER = ("exposure-service/1", "exposure-service/2")   # exports of the earlier stages are taken over
 
 
 def canonical(value) -> str:
@@ -57,10 +57,11 @@ def export_document(records: list) -> dict:
     return {"format": FORMAT, "records": records, "checksum": digest(records)}
 
 
-def check_document(document) -> list:
-    """The records of an export document, or `422 validation_failed`."""
+def check_document(document) -> tuple:
+    """The records of an export document and whether an earlier stage's service exported it, or
+    `422 validation_failed`."""
     rules.require_fields(document, ("format", "records", "checksum"), what="document")
-    if document["format"] not in FORMATS or not isinstance(document["records"], list) or \
-            document["checksum"] != digest(document["records"]):
+    if document["format"] not in (*OLDER, FORMAT) or not isinstance(document["records"], list) \
+            or document["checksum"] != digest(document["records"]):
         raise invalid("not a document this service exported")
-    return document["records"]
+    return document["records"], document["format"] in OLDER

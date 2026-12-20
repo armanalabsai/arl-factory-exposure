@@ -18,7 +18,8 @@ class Base(unittest.TestCase):
 class Releases(Base):
     def test_a_release_is_echoed_and_cannot_be_repeated(self):
         self.assertEqual(self.api.release("1.10.0", 4), (201, {"release": {
-            "ecosystem": "plain", "package": "libz", "version": "1.10.0", "day": 4}}))
+            "ecosystem": "plain", "package": "libz", "version": "1.10.0", "day": 4,
+            "requires": []}}))
         self.assertEqual(self.api.release("1.10.0", 4)[1]["error"]["code"], "already_released")
 
 
@@ -83,7 +84,8 @@ class Exposures(Base):
         self.api.scan("d1", 4, libz="1.0.0")
         self.assertEqual(self.exposures()["exposures"], [{
             "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
-            "version": "1.0.0", "opened_day": 4, "fix_by": 34, "exploited": False, "overdue": False}])
+            "version": "1.0.0", "via": ["libz"], "opened_day": 4, "fix_by": 34,
+            "exploited": False, "overdue": False}])
         self.api.scan("d1", 5, libz="1.1.0")
         self.assertEqual(self.exposures()["exposures"][0]["version"], "1.1.0")
         self.assertEqual(self.exposures()["exposures"][0]["opened_day"], 4)
