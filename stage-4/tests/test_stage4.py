@@ -557,6 +557,67 @@ class ChoiceWithoutTime(unittest.TestCase):
             self.check()
 
 
+class CoupledChains(unittest.TestCase):
+    """Closing the exposure moves libz and each of L packages that require it, each to one of
+    W newer releases; the last package only has its newest release that works, which a search
+    that tries releases in turn only finds at the end."""
+
+    def chain(self, count, width, slots_extra=2):
+        api = Client()
+        api.reset({"teams": [{"team_id": "t1", "token": "tok-t1"}],
+                   "deployments": [{"deployment_id": "d1", "team_id": "t1", "criticality": 5,
+                                    "windows": [0, 1, 2, 3, 4, 5, 6]}],
+                   "feed_token": "feed", "scanner_token": "scanner", "ops_token": "ops"})
+        wren = {"ecosystem": "wren", "day": 0}
+
+        def release(package, version, needs=None):
+            body = {**wren, "package": package, "version": version}
+            if needs:
+                body["requires"] = [{"package": needs[0], "range": {"introduced": needs[1],
+                                                                    "fixed": needs[2]}}]
+            self.assertEqual(api.post("/releases", "feed", body)[0], 201)
+        release("libz", "1.0.0")
+        release("libz", "2.0.0")
+        release("libx", "1.0.0")
+        for number in range(1, count + 1):
+            name = f"m{number:02}"
+            release(name, "1.0.0", ("libz", "1.0.0", "2.0.0"))
+            for later in range(2, width + 2):
+                last = number == count and later <= width
+                release(name, f"{later}.0.0", ("libx", "1.0.0", "2.0.0") if last
+                        else ("libz", "2.0.0", "3.0.0"))
+        api.post("/deployments/d1/scans", "scanner", {"day": 1, "packages": [
+            {"ecosystem": "wren", "package": name, "version": "1.0.0"}
+            for name in ["libz"] + [f"m{number:02}" for number in range(1, count + 1)]]})
+        self.assertEqual(api.post("/advisories", "feed", {
+            "ecosystem": "wren", "advisory_id": "A1", "package": "libz", "severity": 90,
+            "likelihood": 10, "ranges": [{"introduced": None, "fixed": "2.0.0"}], "day": 2})[0], 201)
+        status, body = api.post("/plans", "ops", {"day": 3, "slots": count + slots_extra + 1})
+        self.assertEqual(status, 201, body)
+        return {(one["package"], one["version"]) for one in body["plan"]["upgrades"]}
+
+    def closes(self, count, width):
+        moved = self.chain(count, width)
+        self.assertIn(("libz", "2.0.0"), moved)
+        self.assertEqual({package for package, _ in moved},
+                         {"libz"} | {f"m{number:02}" for number in range(1, count + 1)})
+        self.assertIn((f"m{count:02}", f"{width + 1}.0.0"), moved)
+
+    def test_a_chain_of_eight_with_two_releases_each(self):
+        self.closes(8, 2)
+
+    def test_a_chain_of_five_with_six_releases_each(self):
+        self.closes(5, 6)
+
+    def test_with_no_time_at_all(self):
+        with mock.patch.object(planner, "ORDER_SECONDS", -1.0), \
+                mock.patch.object(planner, "LAST_SECONDS", -1.0):
+            self.closes(7, 3)
+
+    def test_a_long_chain(self):
+        self.closes(40, 3)
+
+
 class PrunedCompletion(unittest.TestCase):
     """A release that needs a package the deployment does not run is never tried: the plan is
     the one without that shortcut."""

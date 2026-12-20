@@ -34,6 +34,7 @@ STALL_DISCOUNT = 10
 # by a count of searched branches, COMPLETE_CALLS, so it ends the same way on every machine; only
 # HARD_SECONDS, far above what the count takes, guards a request that must be answered in a second.
 SEARCH_STEPS = 200
+DESCENT_STEPS = 4000       # choices tried once a search of few choices at a time has run out
 ORDER_SECONDS = 0.3
 LAST_SECONDS = 0.6
 COMPLETE_CALLS = 3000
@@ -196,12 +197,15 @@ class Fleet:
         holder, need, rng = bad
         found = []
         if need in self.keys and need not in extra and need not in self.moves:
-            found.extend((need, key) for key in self.newer(need) if holds(key, rng))
+            found.extend((need, key) for key in self.newer(need)
+                         if holds(key, rng) and not self.lacks(need, key))
         if holder not in extra and holder not in self.moves:
             requires = self.state.requires
             final = extra[need] if need in extra else self.moves.get(need, self.keys.get(need))
             settled, later = [], []
             for key in self.newer(holder):
+                if self.lacks(holder, key):
+                    continue                   # it requires a package that is not run
                 asked = [wanted for other, wanted in requires.get((holder, key), ()) if other == need]
                 if not asked:
                     settled.append((holder, key))
@@ -222,6 +226,7 @@ class Search:
         self.cut = False               # a branch was cut for its number of choices
         self.dear = False              # a branch was cut for what it would cost
         self.spent = False             # the search ran out of steps or time
+        self.timed = False             # ... of time (or of the plan's branches), not of steps
 
     def find(self, pkg: tuple, key):
         """The moves to add to the plan with `pkg` -> `key`, or None: first with the moves the
@@ -230,9 +235,17 @@ class Search:
         while True:
             self.cut = False
             found = self.grow({pkg: key}, choices)
-            if found is not None or not self.cut or self.spent or self.forced:
+            if found is not None or not self.cut or self.forced:
                 return found
+            if self.spent:
+                return None if self.timed else self.descend({pkg: key})
             choices += 1
+
+    def descend(self, extra: dict):
+        """When trying more choices at a time ran out of steps: the moves that make `extra` allowed
+        choosing as many ways as it takes, trying the ways of one choice in turn."""
+        self.steps, self.spent, self.cut = DESCENT_STEPS, False, False
+        return self.grow(extra, None)
 
     def grow(self, extra: dict, choices: int):
         """`extra`, grown by the forced moves and by at most `choices` moves chosen between
@@ -243,7 +256,7 @@ class Search:
             if not bad:
                 return extra
             if not self.forced and self.planner.out_of_time():
-                self.spent = True
+                self.spent = self.timed = True
                 return None
             ways = None
             for one in bad:
@@ -272,7 +285,7 @@ class Search:
             if not self.planner.fits(grown):
                 self.dear = True
                 continue
-            found = self.grow(grown, choices - 1)
+            found = self.grow(grown, None if choices is None else choices - 1)
             if found is not None or self.spent:
                 return found
         return None
