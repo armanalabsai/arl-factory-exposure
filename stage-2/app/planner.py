@@ -12,6 +12,10 @@ from itertools import count
 from . import rules
 
 PLAIN = "plain"
+# Days added to the wait for the deployment's next window when valuing an exposure: slots are
+# scarce, so an exposure left open today is likely to stay open past the next window too.
+# Chosen by measuring world_2 seeds 1-5 (total loss -11% against 0, flat from 4 to 7).
+HORIZON_PAD = 5
 
 
 def avoided(deployment, advisory, due: int, day: int, days: int) -> int:
@@ -67,7 +71,7 @@ class Pairs:
             deployment = state.deployments[deployment_id]
             if day % 7 not in deployment.windows or deployment.frozen(day):
                 continue
-            wait = wait_after(deployment, day)
+            wait = wait_after(deployment, day) + HORIZON_PAD
             by_package = {}
             for advisory_id, (_, due) in state.exposed[deployment_id].items():
                 advisory = state.advisories[advisory_id]
