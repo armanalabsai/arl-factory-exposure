@@ -40,14 +40,22 @@ def options(state, deployment, pkg: tuple, rows: list, day: int, days: int) -> l
     costs = [(state.safe_set(advisory),
               avoided(deployment, advisory, rules.fix_by(day, advisory.severity), day, days))
              for advisory in state.advised[pkg] if advisory.advisory_id not in held]
+    opened = sum(cost for _, cost in costs)
+    yanked = state.yanked
     found = []
     for key in released[bisect_right(released, deployment.packages[pkg][0]):]:
-        if (*pkg, key) in state.yanked:
+        if yanked and (*pkg, key) in yanked:
             continue
-        closed = [value for safe, value in gains if key in safe]
-        if closed:
-            found.append((sum(closed) - sum(cost for safe, cost in costs if key not in safe),
-                          key))
+        closes, closed = False, 0
+        for safe, value in gains:
+            if key in safe:
+                closes, closed = True, closed + value
+        if closes:
+            kept = 0
+            for safe, cost in costs:
+                if key in safe:
+                    kept += cost
+            found.append((closed - (opened - kept), key))
     found.sort()
     return found
 
