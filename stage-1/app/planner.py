@@ -5,9 +5,12 @@ from . import rules
 
 
 def avoided(deployment, advisory, due: int, day: int, days: int) -> int:
-    """The weight an exposure would add over the `days` days from `day` on if it stayed open."""
-    return sum(rules.weight(deployment.criticality, advisory.severity, advisory.exploited_day,
-                            due, one) for one in range(day, day + days))
+    """The weight an exposure would add over the `days` days from `day` on if it stayed open:
+    each day weighs as in rules.weight, and the days after `due` weigh the overdue factor more."""
+    late = max(0, min(days, day + days - 1 - due))
+    return (deployment.criticality * advisory.severity *
+            (rules.EXPLOITED_FACTOR if advisory.exploited_day is not None else 1) *
+            (days - late + rules.OVERDUE_FACTOR * late))
 
 
 def best_upgrade(state, deployment, package: str, rows: list, day: int, days: int):
@@ -17,18 +20,18 @@ def best_upgrade(state, deployment, package: str, rows: list, day: int, days: in
     Returns (value, version), or None if no release closes any."""
     released = state.releases[package]
     held = {advisory.advisory_id for advisory, _ in rows}
+    gains = [(state.safe_set(advisory), avoided(deployment, advisory, due, day, days))
+             for advisory, due in rows]
+    costs = [(state.safe_set(advisory),
+              avoided(deployment, advisory, rules.fix_by(day, advisory.severity), day, days))
+             for advisory in state.advised[package] if advisory.advisory_id not in held]
     best = None
     for version in released[bisect_right(released, deployment.packages[package]):]:
-        closed = [(advisory, due) for advisory, due in rows
-                  if version in state.safe_set(advisory)]
-        if not closed:
-            continue
-        value = sum(avoided(deployment, advisory, due, day, days) for advisory, due in closed)
-        value -= sum(avoided(deployment, advisory, rules.fix_by(day, advisory.severity), day, days)
-                     for advisory in state.advised[package]
-                     if advisory.advisory_id not in held and version not in state.safe_set(advisory))
-        if best is None or value >= best[0]:
-            best = (value, version)
+        closed = [value for safe, value in gains if version in safe]
+        if closed:
+            value = sum(closed) - sum(cost for safe, cost in costs if version not in safe)
+            if best is None or value >= best[0]:
+                best = (value, version)
     return best
 
 
