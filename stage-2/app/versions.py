@@ -26,6 +26,17 @@ _NEUTRAL = (0,)
 _CRANE_RUNS = 2 * (LONGEST + 2)     # enough runs for any text of at most 64 characters
 
 
+class Key(tuple):
+    """A key that is long to hash, which hashes only once."""
+
+    def __hash__(self):
+        try:
+            return self.hashed
+        except AttributeError:
+            self.hashed = tuple.__hash__(self)
+            return self.hashed
+
+
 def _plain(found) -> tuple:
     return tuple(int(part) for part in found.groups())
 
@@ -75,7 +86,7 @@ def _crane(found):
     epoch, upstream, revision = found.groups()
     if _LONG_DIGITS.search(upstream) or (revision and _LONG_DIGITS.search(revision)):
         return None
-    return int(epoch or 0), _crane_part(upstream), _crane_part(revision or "0")
+    return Key((int(epoch or 0), _crane_part(upstream), _crane_part(revision or "0")))
 
 
 _PARSERS = {"plain": (_PLAIN, _plain), "wren": (_WREN, _wren), "heron": (_HERON, _heron),
