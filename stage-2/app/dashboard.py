@@ -26,7 +26,8 @@ PAGE = r"""<!doctype html>
   header { padding: 20px clamp(16px, 4vw, 40px) 4px; }
   h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.01em; }
   .lede { margin: 2px 0 0; color: var(--muted); }
-  main { padding: 16px clamp(16px, 4vw, 40px) 40px; display: grid; gap: 16px; max-width: 1200px; }
+  main { padding: 16px clamp(16px, 4vw, 40px) 40px; display: grid; gap: 16px; max-width: 1200px;
+         grid-template-columns: minmax(0, 1fr); }
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
            padding: 16px; }
   .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
