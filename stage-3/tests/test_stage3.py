@@ -1,6 +1,7 @@
 """Stage 3: requirements, via, plans that move packages together, reading the past, upgrades."""
 import json
 import os
+import random
 import time
 import unittest
 from unittest import mock
@@ -497,6 +498,51 @@ class Volume(Base):
         # twenty-five of each deployment all move, in one slot per package and version
         self.assertEqual(len(upgrades), 150 * 25)
         self.assertEqual(len({(one["package"], one["version"]) for one in upgrades}), 100)
+
+    def test_a_start_of_quarter_with_every_exposure_open_fills_the_slots(self):
+        """150 deployments of 30 random packages out of 100 (a quarter of them plain), six
+        advisories on each package, releases 10 and up requiring three or ten peers: 27,000
+        open exposures, every one with a release that closes it alone, and more upgrades than
+        slots, so a plan that returns early with slots free is a break of rule 4."""
+        rnd = random.Random(5)
+        ecosystem = lambda package: "plain" if package % 4 == 0 else "wren"
+        self.api.reset({**FLEET, "deployments": [
+            {"deployment_id": f"d{i:03}", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS}
+            for i in range(150)]})
+        asked = {}
+        for package in range(100):
+            peers = [other for other in range(100)
+                     if other != package and ecosystem(other) == ecosystem(package)]
+            for version in range(20):
+                count = 0 if version < 5 else 3 if version < 10 else 10
+                asked[package, version] = rnd.sample(peers, count)
+                status, _ = self.api.post("/releases", "feed", {
+                    "ecosystem": ecosystem(package), "package": f"p{package:03}",
+                    "version": f"1.{version}.0", "day": 0,
+                    "requires": [needs(f"p{other:03}", "1.0.0", "3.0.0")
+                                 for other in asked[package, version]]})
+                self.assertEqual(status, 201)
+            for number in range(6):
+                self.api.post("/advisories", "feed", {
+                    "advisory_id": f"A{package:03}{number}", "ecosystem": ecosystem(package),
+                    "package": f"p{package:03}", "ranges": [between("1.0.0", f"1.{rnd.randint(1, 9)}.0")],
+                    "severity": rnd.randint(20, 89), "likelihood": 50, "day": 0})
+        running = {}
+        for i in range(150):
+            running[f"d{i:03}"] = rnd.sample(range(100), 30)
+            self.api.post(f"/deployments/d{i:03}/scans", "scanner", {"day": 1, "packages": [
+                {"ecosystem": ecosystem(package), "package": f"p{package:03}", "version": "1.0.0"}
+                for package in sorted(running[f"d{i:03}"])]})
+        began = time.monotonic()
+        upgrades = self.plan(2, 1000)
+        self.assertLess(time.monotonic() - began, 1.0)
+        slots = sum(one["ecosystem"] == "plain" for one in upgrades) + len(
+            {(one["package"], one["version"]) for one in upgrades if one["ecosystem"] != "plain"})
+        self.assertEqual(slots, 1000)
+        for one in upgrades:
+            package, version = int(one["package"][1:]), int(one["version"].split(".")[1])
+            self.assertTrue(all(other in running[one["deployment_id"]]
+                                for other in asked[package, version]), one)
 
 
 if __name__ == "__main__":
