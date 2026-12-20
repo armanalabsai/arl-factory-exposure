@@ -1,12 +1,12 @@
-# Exposure, stage 3
+# Exposure, stage 4
 
 Python 3.12 and its standard library only; storage is SQLite inside the container
 (`/data/exposure.db`, written with `synchronous=FULL` before every answer).
 
 Build and start (from this folder):
 
-    docker build -t exposure-stage-3 .
-    docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-3
+    docker build -t exposure-stage-4 .
+    docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-4
 
 `GET /health` answers 200 as soon as the log has been replayed. State is kept in `/data` of the
 container, so it survives `docker restart` and `docker kill` of the same container.
@@ -15,25 +15,46 @@ Own tests (no dependencies; Python 3.12), from this folder:
 
     python -m unittest discover -s tests -t .
 
-What stage 3 adds, and where it lives:
+Stages 1 to 3 are in `../stage-1` to `../stage-3` and are not changed; this folder is the stage
+3 service with the changes below (`tests/test_stage4.py` covers each of them).
 
-- `requires` on releases and `via` on exposures: `app/rules.py` (`parse_requires`),
-  `app/graph.py` (top-level packages), `app/state.py` (`State.release`, `exposure_row`).
-- Reading the past (`as_of`): `State` keeps every scan, every change of criticality and windows
-  and every exposure with the days it was open, so a past day is read, not replayed
-  (`open_then`, `Deployment.scan_at`, `Deployment.settings_at`).
-- Plans: `app/planner.py` moves packages together when a requirement would break (rule 3) and
-  goes on until no set of upgrades of one deployment could still close an exposure (rule 4).
-  The packages a move forces are found by following the requirements (no depth cap); only a
-  real choice between ways is searched, 200 choices at most per upgrade. Limit: a request must
-  be answered in a second, so after 0.3 s the plan stops ordering upgrades by value and only
-  completes, and after 0.6 s it stops. Measured here: 300 deployments x 30 packages with every
-  release requiring five neighbours, 9000 exposures, 1000 slots: all 7500 closable exposures
-  are closed in 0.4 s. With 32,000 open exposures and requirements on ten packages (the dense
-  case) building the candidate upgrades alone takes 0.4-0.6 s, so the stop at 0.6 s ends the
-  plan early: a slot may stay unused although a closing set exists, and every upgrade in the
-  plan still satisfies rule 3.
-- Upgrades: `POST /_test/import` takes the exports of stages 1 and 2 (`app/transfer.py`); after
-  such an import `as_of` may not name a day before the highest day the document records.
+What stage 4 adds, and where it lives:
+
+- Amendments, withdrawals and `since` on exploit flags: `app/routes.py` (`check_amendment`,
+  `refine_amendment`, `run_withdrawal`, `check_flag`), `State.amend`, `State.withdraw`,
+  `State.flag`. An advisory keeps every revision (`Revision`: ranges and severity from a moment
+  on), `amended_day` and `withdrawn_day`. A body is checked in the order of the spec: ids,
+  body (an amendment's ranges are read in the advisory's ecosystem, `Route.refine`), key,
+  stale time, then the state (`withdrawn`, `already_exploited`, `before_publication`).
+- Exposures by moment: a moment is `(day, number of the request)`. `State.history` works out
+  every exposure of a deployment from its scans and the revisions of the advisories of the
+  packages it ran (`exposures_to`), so a late scan or amendment gives the same answer as if it
+  had come in order. The requests that arrive in order of day (all but late scans) only open
+  and close exposures at the current moment (`open`, `close`); a late scan works out the
+  exposures of its deployment again (`State.refresh`). `fix_by` is not stored: it is the
+  opened day plus the days for the severity on the day read (`Advisory.severity_at`).
+- Late scans: `Route.late` (14 for scans, 0 for the rest) in `service.apply`, which also keeps
+  the floor of an upgrade. Scans are kept sorted by day and acceptance (`Deployment.scans`);
+  `last_scan_day` is the highest day.
+- Reading what was known: `known` on `GET /exposures` and `GET /summary` (`State.view`).
+  `State.marks` remembers which request first raised the highest day over each earlier day, so
+  `known` names a number of requests (`cutoff_of`) and every view (`history`, `scan_at`,
+  `severity_at`, `exploited_on`, `accepted_until`) counts only requests before it.
+- Accepted risk: `POST /acceptances` (`State.accept`); `accepted_until` on every exposure, no
+  `overdue`, weight 0 and not counted by rule 4 on a day an acceptance covers
+  (`State.count`, `planner.build_units`).
+- Upgrades: `POST /_test/import` takes the exports of stages 1 to 3 (`app/transfer.py`; format
+  `exposure-service/4` is exported); after such an import a scan or a `known` before the
+  highest day the document records is refused (`State.floor`).
+- Failed upgrades need nothing from the service: a deployment runs what its scans report.
+
+Stage 3 parts (requirements, `via`, `as_of`, plans that move packages together) work as before.
+A request must be answered in a second, so after 0.3 s the plan stops ordering upgrades by
+value and after 0.6 s it stops: on a very large fleet a slot may stay unused, and every upgrade
+in the plan still satisfies rule 3.
+
+Limits: the first `known` read after a change works out the exposures of each deployment again
+from its scans (and keeps them for later reads of the same `known`); on a very large fleet that
+first read takes longer than the next ones.
 
 Requests run one at a time under a single lock.
