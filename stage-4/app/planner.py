@@ -19,6 +19,11 @@ PLAIN = "plain"
 # scarce, so an exposure left open today is likely to stay open past the next window too.
 # Chosen by measuring world_2 seeds 1-5 (total loss -11% against 0, flat from 4 to 7).
 HORIZON_PAD = 5
+# A team that carried out none of its upgrades of a plan up to STALL_DAYS ago has its upgrades
+# valued at 1/STALL_DISCOUNT of their weight avoided today (they are still planned when slots
+# remain).
+STALL_DAYS = 2
+STALL_DISCOUNT = 10
 # A request is to be answered in a second. Packages that must move with an upgrade are found by
 # following the requirements, which takes no clock and no depth cap (a requirement with one way
 # to be kept forces that move); only a real choice between ways is searched, for at most
@@ -43,14 +48,15 @@ def avoided(deployment, advisory, due: int, day: int, days: int) -> int:
 def worth(state, deployment, pkg: tuple, rows: list, day: int, days: int,
           kept_ids: tuple = ()) -> list:
     """The releases of `pkg` that close at least one of the exposures in `rows` ((advisory,
-    fix-by day) pairs) of a deployment, as (version key, value), oldest first. The value is the
-    weight avoided by the exposures the release closes, net of the exposures it would open;
-    the exposures of `kept_ids` (advisory ids) are held too, but accepted, so closing them
-    gains nothing. Yanked releases are left out. It is the same for every deployment that holds
+    fix-by day, first day that weighs) triples) of a deployment, as (version key, value), oldest
+    first. The value is the weight avoided by the exposures the release closes, net of the
+    exposures it would open; the exposures of `kept_ids` (advisory ids) are held too, but
+    accepted for the whole span, so closing them gains nothing. Yanked releases are left out. It is the same for every deployment that holds
     the same exposures of a package, whatever version it runs."""
-    held = {advisory.advisory_id for advisory, _ in rows}.union(kept_ids)
-    gains = [(state.safe_set(advisory), avoided(deployment, advisory, due, day, days))
-             for advisory, due in rows]
+    held = {advisory.advisory_id for advisory, _, _ in rows}.union(kept_ids)
+    gains = [(state.safe_set(advisory),
+              avoided(deployment, advisory, due, start, day + days - start))
+             for advisory, due, start in rows]
     costs = [(state.safe_set(advisory),
               avoided(deployment, advisory, rules.fix_by(day, advisory.severity), day, days))
              for advisory in state.advised[pkg]
@@ -90,6 +96,26 @@ def wait_after(deployment, day: int) -> int:
         if gap > 400:
             return 7
     return gap
+
+
+def stalled_teams(state, day: int) -> set:
+    """The teams that carried out none of two or more upgrades of the latest plan within the
+    last two days (a team may fail its upgrades for several days, spec "Upgrades that fail"):
+    their upgrades are likelier to fail again, so the plan values them less."""
+    earlier = [past for past in state.plans if day - STALL_DAYS <= past < day]
+    if not earlier:
+        return set()
+    planned, carried = {}, {}
+    for one in state.plans[max(earlier)]["upgrades"]:
+        deployment = state.deployments[one["deployment_id"]]
+        pkg = (one["ecosystem"], one["package"])
+        wanted = next((key for key, text in state.texts[pkg].items()
+                       if text == one["version"]), None)
+        running = deployment.packages.get(pkg)
+        planned[deployment.team_id] = planned.get(deployment.team_id, 0) + 1
+        if running is not None and wanted is not None and running[0] >= wanted:
+            carried[deployment.team_id] = carried.get(deployment.team_id, 0) + 1
+    return {team for team, count_ in planned.items() if count_ >= 2 and team not in carried}
 
 
 def holds(key, bounds: tuple) -> bool:
@@ -282,6 +308,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         """Every (deployment, package) that today's plan may upgrade, the most valuable first."""
         units, tables, seen = [], {}, {}
         state, day = self.state, self.day
+        stalled = stalled_teams(state, day)
         for deployment_id in state.order:
             deployment = state.deployments[deployment_id]
             if day % 7 not in deployment.windows or deployment.frozen(day):
@@ -290,22 +317,29 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             by_package, accepted = {}, {}
             for advisory_id, opened in state.exposed[deployment_id].items():
                 advisory = state.advisories[advisory_id]
-                if state.accepted_until(deployment_id, advisory_id, day) is not None:
+                until = state.accepted_until(deployment_id, advisory_id, day)
+                if until is not None and until + 1 >= day + wait:
                     accepted.setdefault(advisory.pkg, []).append(advisory_id)
                 else:
                     due = rules.fix_by(opened, advisory.severity)
-                    by_package.setdefault(advisory.pkg, []).append((advisory, due))
+                    start = day if until is None else until + 1
+                    by_package.setdefault(advisory.pkg, []).append((advisory, due, start))
             for pkg, rows in by_package.items():
                 # deployments in the same case share the answer, and the list that holds it
                 kept = tuple(sorted(accepted.get(pkg, ())))
                 held = (pkg, deployment.criticality, wait,
-                        tuple((advisory.advisory_id, due) for advisory, due in rows), kept)
+                        tuple((advisory.advisory_id, due, start) for advisory, due, start in rows),
+                        kept)
                 case = (held, deployment.packages[pkg][0])
                 if case not in seen:
                     if held not in tables:
                         tables[held] = worth(state, deployment, pkg, rows, day, wait, kept)
                     seen[case] = options(deployment, pkg, tables[held])
                 found = seen[case]
+                if found and deployment.team_id in stalled:
+                    found = seen.setdefault((case, "stalled"), sorted(
+                        (value // STALL_DISCOUNT or 1 if value > 0 else value, key)
+                        for value, key in found))
                 if found:
                     units.append(Unit(deployment_id, pkg, found))
         units.sort(key=lambda unit: (-unit.found[-1][0], unit.deployment_id, unit.pkg))

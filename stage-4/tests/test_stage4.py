@@ -2,6 +2,8 @@
 accepted risk and upgrades from stage 3."""
 import unittest
 
+from app import planner
+
 from tests.support import Client
 
 
@@ -307,11 +309,44 @@ class Acceptances(Base):
 
     def test_a_plan_leaves_accepted_exposures_off(self):
         self.api.scan("d3", 3, libz="1.1.0")
-        self.accept(3, 9)
+        self.accept(3, 40)
         plan = self.api.post("/plans", "ops", {"day": 7, "slots": 5})[1]["plan"]["upgrades"]
         self.assertEqual([one["deployment_id"] for one in plan], ["d3"])
-        later = self.api.post("/plans", "ops", {"day": 14, "slots": 5})[1]["plan"]["upgrades"]
+        later = self.api.post("/plans", "ops", {"day": 42, "slots": 5})[1]["plan"]["upgrades"]
         self.assertEqual(sorted(one["deployment_id"] for one in later), ["d1", "d3"])
+
+    def test_a_plan_may_close_an_exposure_whose_acceptance_ends_soon(self):
+        self.accept(3, 9)
+        plan = self.api.post("/plans", "ops", {"day": 7, "slots": 5})[1]["plan"]["upgrades"]
+        self.assertEqual([one["deployment_id"] for one in plan], ["d1"])
+
+
+class Stalled(Base):
+    def setUp(self):
+        super().setUp()
+        self.api.advise("A1", 1)
+        for deployment in ("d1", "d3"):
+            self.api.scan(deployment, 3, libz="1.1.0")
+        self.api.post("/plans", "ops", {"day": 7, "slots": 5})
+
+    def stalled(self, day):
+        return planner.stalled_teams(self.api.service.state, day)
+
+    def test_a_team_that_carried_out_none_of_two_upgrades_is_stalled_for_two_days(self):
+        self.assertEqual((self.stalled(7), self.stalled(8), self.stalled(9), self.stalled(10)),
+                         (set(), {"t1"}, {"t1"}, set()))
+
+    def test_a_team_that_carried_one_out_is_not_stalled(self):
+        wanted = self.api.service.state.plans[7]["upgrades"][-1]
+        self.api.scan(wanted["deployment_id"], 7, libz=wanted["version"])
+        self.assertEqual(self.stalled(8), set())
+
+    def test_a_stalled_team_is_planned_after_a_team_that_is_not(self):
+        self.api.post("/deployments/d3/changes", "ops", {"day": 7, "criticality": 5})
+        self.api.post("/deployments/d2/changes", "ops", {"day": 7, "criticality": 1, "windows": [0, 1, 2, 3, 4, 5, 6]})
+        self.api.scan("d2", 7, libz="1.0.0")
+        plan = self.api.post("/plans", "ops", {"day": 8, "slots": 1})[1]["plan"]["upgrades"]
+        self.assertEqual([one["deployment_id"] for one in plan], ["d2"])
 
 
 class Upgrades(Base):
