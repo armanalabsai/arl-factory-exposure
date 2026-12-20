@@ -7,7 +7,9 @@ can move to at once. Upgrades of one deployment are carried out together, so eve
 of an upgraded package and every requirement on one must hold afterwards (stage 3): moving one
 package may take moving others with it.
 """
+import heapq
 from bisect import bisect_right
+from itertools import count
 
 from . import rules
 
@@ -186,6 +188,7 @@ class Planner:
         self.plain = 0                 # slots taken by upgrades of plain packages
         self.version = {}              # deployment id -> number of upgrades it has in the plan
         self.fleets = {}
+        self.dear = False              # whether the last upgrade tried was refused for its cost
         self.units = self.build_units()
 
     @property
@@ -235,14 +238,48 @@ class Planner:
         return all(pkg[0] != PLAIN and (pkg, key) in self.groups for pkg, key in extra.items())
 
     def run(self) -> None:
-        """Add upgrades until nothing more can be added: a slot is left unused only when no
-        set of upgrades of one deployment that rule 3 allows would close an exposure."""
+        """The upgrades worth the most first, then more until nothing can be added: a slot is
+        left unused only when no set of upgrades of one deployment that rule 3 allows would
+        close an exposure."""
+        self.pick_by_value()
         progress = True
         while progress:
             progress = False
             for unit in self.units:
                 if not unit.done and self.retry(unit) and self.attempt(unit):
                     progress = True
+
+    def pick_by_value(self) -> None:
+        """Take the upgrades in order of the weight they avoid. A version of a package outside
+        plain shares its slot among the deployments that move to it, so those count together."""
+        queue, order, groups = [], count(), {}
+        for unit in self.units:
+            if unit.pkg[0] == PLAIN:
+                if unit.found[-1][0] > 0:
+                    heapq.heappush(queue, (-unit.found[-1][0], next(order), unit, None))
+            else:
+                for value, key in unit.found:
+                    groups.setdefault((unit.pkg, key), []).append((value, unit))
+        for group, members in groups.items():
+            total = sum(value for value, _ in members if value > 0)
+            if total > 0:
+                heapq.heappush(queue, (-total, next(order), group, members))
+        while queue and self.taken < self.slots:
+            _, _, what, members = heapq.heappop(queue)
+            if members is None:
+                if not what.done:
+                    self.attempt(what)
+                continue
+            live = [(value, unit) for value, unit in members if not unit.done and value > 0]
+            total = sum(value for value, _ in live)
+            if total <= 0:
+                continue
+            if queue and -queue[0][0] > total:
+                heapq.heappush(queue, (-total, next(order), what, live))
+                continue
+            for value, unit in sorted(live, key=lambda one: -one[0]):
+                if not unit.done:
+                    self.move(unit, what[1], value)
 
     def retry(self, unit: Unit) -> bool:
         """Whether something has changed since `unit` last failed to be added."""
@@ -254,31 +291,40 @@ class Planner:
 
     def attempt(self, unit: Unit) -> bool:
         """Add the upgrade of `unit`, with whatever moves with it, that is worth the most and
-        allowed, if there is one."""
+        allowed, if there is one; one that joins a slot the plan has taken comes before one
+        that takes another."""
+        deployment_id = unit.deployment_id
+        self.dear = False
+        targets = list(reversed(unit.found))
+        free = [one for one in targets if one[0] >= 0 and (unit.pkg, one[1]) in self.groups]
+        for value, key in free + [one for one in targets if one not in free]:
+            if self.move(unit, key, value):
+                return True
+        unit.seen = (self.version.get(deployment_id, 0), len(self.groups))
+        unit.dear = self.dear or self.taken >= self.slots
+        return False
+
+    def move(self, unit: Unit, key, value: int) -> bool:
+        """Add the upgrade of `unit` to `key`, with whatever moves with it, if it is allowed
+        and worth a slot (or takes none)."""
         deployment_id = unit.deployment_id
         base = self.moves.setdefault(deployment_id, {})
         if unit.pkg in base:
             unit.done = True
             return False
-        fleet = self.fleet(deployment_id)
-        search = Search(fleet, base, self.cost)
-        for value, key in reversed(unit.found):
-            if self.taken >= self.slots and value <= 0:
-                continue
-            if not self.cost({unit.pkg: key}):
-                search.dear = True
-                continue
-            found = search.find(unit.pkg, key)
-            if found is None:
-                continue
-            if self.taken >= self.slots and not self.costs_nothing(found):
-                continue
-            self.add(deployment_id, found)
-            unit.done = True
-            return True
-        unit.seen = (self.version.get(deployment_id, 0), len(self.groups))
-        unit.dear = search.dear or self.taken >= self.slots
-        return False
+        if self.taken >= self.slots and value <= 0:
+            return False
+        if not self.cost({unit.pkg: key}):
+            self.dear = True
+            return False
+        search = Search(self.fleet(deployment_id), base, self.cost)
+        found = search.find(unit.pkg, key)
+        self.dear = self.dear or search.dear
+        if found is None or (self.taken >= self.slots and not self.costs_nothing(found)):
+            return False
+        self.add(deployment_id, found)
+        unit.done = True
+        return True
 
     def add(self, deployment_id: str, found: dict) -> None:
         """Put moves into the plan."""
