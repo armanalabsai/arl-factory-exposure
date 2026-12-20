@@ -49,9 +49,14 @@ What stage 4 adds, and where it lives:
 - Failed upgrades need nothing from the service: a deployment runs what its scans report.
 
 Stage 3 parts (requirements, `via`, `as_of`, plans that move packages together) work as before.
-A request must be answered in a second, so after 0.3 s the plan stops ordering upgrades by
-value and after 0.6 s it stops: on a very large fleet a slot may stay unused, and every upgrade
-in the plan still satisfies rule 3.
+A request must be answered in a second. The plan is made in three steps: upgrades in order of
+the weight they avoid (cut by the clock after 0.3 s), then every upgrade whose other moves the
+requirements force, with no clock, then every upgrade that takes a choice between ways, searched
+within a fixed count of branches (`COMPLETE_CALLS`), so it ends the same way on every machine.
+A slot is left unused only when no set of upgrades of one deployment that rule 3 allows closes
+an exposure, as far as that search reaches; the clock only affects the order and the extra moves
+tried in the first step, and a limit of 0.8 s guards the request. Every upgrade in the plan
+satisfies rule 3.
 
 Limits: the first `known` read after a change works out the exposures of each deployment again
 from its scans (and keeps them for later reads of the same `known`); on a very large fleet that

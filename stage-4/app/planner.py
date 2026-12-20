@@ -27,13 +27,17 @@ STALL_DISCOUNT = 10
 # A request is to be answered in a second. Packages that must move with an upgrade are found by
 # following the requirements, which takes no clock and no depth cap (a requirement with one way
 # to be kept forces that move); only a real choice between ways is searched, for at most
-# SEARCH_STEPS choices per upgrade. The clock cuts two things, both measured from the start of
-# the plan: the ordering of upgrades by value (after ORDER_SECONDS the plan only completes: it
-# adds what can still be added) and the plan itself (after LAST_SECONDS), so a very large fleet
-# on a slow machine may leave a slot unused.
+# SEARCH_STEPS choices per upgrade. The clock cuts only what is optional, measured from the start
+# of the plan: the ordering of upgrades by value (after ORDER_SECONDS the plan only completes: it
+# adds what can still be added) and the search for better moves in that ordering (after
+# LAST_SECONDS). The completion pass, which decides whether a slot stays unused (rule 4), is cut
+# by a count of searched branches, COMPLETE_CALLS, so it ends the same way on every machine; only
+# HARD_SECONDS, far above what the count takes, guards a request that must be answered in a second.
 SEARCH_STEPS = 200
 ORDER_SECONDS = 0.3
 LAST_SECONDS = 0.6
+COMPLETE_CALLS = 3000
+HARD_SECONDS = 0.8
 
 
 def avoided(deployment, advisory, due: int, day: int, days: int) -> int:
@@ -232,7 +236,7 @@ class Search:
             bad = self.fleet.broken(extra)
             if not bad:
                 return extra
-            if not self.forced and self.planner.last():
+            if not self.forced and self.planner.out_of_time():
                 self.spent = True
                 return None
             ways = None
@@ -292,6 +296,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         self.refused = {}              # (deployment id, package, key) -> deployment version
         self.dear = False              # whether the last upgrade tried was refused for its cost
         self.forced = False            # whether upgrades are tried with the forced moves only
+        self.calls = None              # branches the completion pass may still search; None: clock
         self.units = self.build_units()
 
     @property
@@ -306,6 +311,19 @@ class Planner:  # pylint: disable=too-many-instance-attributes
     def last(self) -> bool:
         """Whether the plan has run for as long as it may."""
         return monotonic() > self.began + LAST_SECONDS
+
+    def out_of_time(self) -> bool:
+        """Whether a search must stop: the clock in the ordering, the branch count in the
+        completion pass."""
+        if self.calls is None:
+            return self.last()
+        self.calls -= 1
+        return self.exhausted()
+
+    def exhausted(self) -> bool:
+        """Whether the completion pass has used its branches (or, far later, the hard limit)."""
+        return not self.forced and self.calls is not None and (
+            self.calls < 0 or monotonic() > self.began + HARD_SECONDS)
 
     def build_units(self) -> list:
         """Every (deployment, package) that today's plan may upgrade, the most valuable first."""
@@ -372,7 +390,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
     def run(self) -> None:
         """The upgrades worth the most first, then more until nothing can be added: a slot is
         left unused only when no set of upgrades of one deployment that rule 3 allows would
-        close an exposure (the clock cuts the first part, and the rest only at LAST_SECONDS)."""
+        close an exposure (the clock cuts only the first part)."""
         self.pick_by_value()
         self.complete(True)
         self.complete(False)
@@ -381,17 +399,18 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         """Add upgrades while slots remain and some can be added. With `forced` only upgrades
         whose requirements force every other move are tried, which takes little work, so the
         clock does not cut it: a slot is left unused only when closing an exposure takes a
-        choice between ways, which the pass that follows may cut by the clock."""
+        choice between ways, which the pass that follows searches within COMPLETE_CALLS branches."""
         self.forced = forced
+        self.calls = None if forced else COMPLETE_CALLS
         progress = True
-        while progress and (forced or not self.last()):
+        while progress and not self.exhausted():
             progress = False
             for unit in self.units:
-                if not forced and self.last():
+                if self.exhausted():
                     break
                 if not unit.done and self.retry(unit) and self.attempt(unit):
                     progress = True
-        self.forced = False
+        self.forced, self.calls = False, None
 
     def pick_by_value(self) -> None:
         """Take the upgrades in order of the weight they avoid. A version of a package outside

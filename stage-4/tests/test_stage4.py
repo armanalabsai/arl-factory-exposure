@@ -486,7 +486,7 @@ class PlansWithoutTime(FailedUpgrades):
     def setUp(self):
         super().setUp()
         for name in ("ORDER_SECONDS", "LAST_SECONDS"):
-            patch = mock.patch.object(planner, name, 0.0)
+            patch = mock.patch.object(planner, name, -1.0)
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -507,8 +507,51 @@ class FleetPlannedWithoutTime(unittest.TestCase):
         api.advise("A1", 0)
         for n in range(40):
             api.scan(f"d{n}", 1, libz="1.0.0")
-        with mock.patch.object(planner, "ORDER_SECONDS", 0.0), \
-                mock.patch.object(planner, "LAST_SECONDS", 0.0):
+        with mock.patch.object(planner, "ORDER_SECONDS", -1.0), \
+                mock.patch.object(planner, "LAST_SECONDS", -1.0):
             status, body = api.post("/plans", "ops", {"day": 2, "slots": 18})
         self.assertEqual(status, 201, body)
         self.assertEqual(len(body["plan"]["upgrades"]), 18)
+
+
+class ChoiceWithoutTime(unittest.TestCase):
+    """Closing the exposure takes a choice between two releases of the package that requires
+    the library: with no time at all the plan must still find one and use its slots."""
+
+    def setUp(self):
+        self.api = Client()
+        self.api.reset()
+        wren = {"ecosystem": "wren"}
+        for package, version, requires in (
+                ("libz", "1.1.0", None), ("libz", "1.2.0", None),
+                ("app", "1.0.0", [{"package": "libz", "range": {"introduced": "1.0.0", "fixed": "1.2.0"}}]),
+                ("app", "2.0.0", None), ("app", "2.1.0", None)):
+            body = {**wren, "package": package, "version": version, "day": 0}
+            if requires:
+                body["requires"] = requires
+            self.assertEqual(self.api.post("/releases", "feed", body)[0], 201)
+        self.assertEqual(self.api.post("/advisories", "feed", {
+            **wren, "advisory_id": "A1", "package": "libz", "severity": 75, "likelihood": 10,
+            "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "day": 0})[0], 201)
+        self.assertEqual(self.api.post("/deployments/d3/scans", "scanner", {"day": 1, "packages": [
+            {**wren, "package": "app", "version": "1.0.0"},
+            {**wren, "package": "libz", "version": "1.1.0"}]})[0], 200)
+
+    def plan(self):
+        status, body = self.api.post("/plans", "ops", {"day": 2, "slots": 2})
+        self.assertEqual(status, 201, body)
+        return [(one["package"], one["version"]) for one in body["plan"]["upgrades"]]
+
+    def check(self):
+        plan = self.plan()
+        self.assertIn(("libz", "1.2.0"), plan)
+        self.assertEqual(len(plan), 2)
+        self.assertIn(plan[0][1], ("2.0.0", "2.1.0"))
+
+    def test_with_the_clock(self):
+        self.check()
+
+    def test_with_no_time_at_all(self):
+        with mock.patch.object(planner, "ORDER_SECONDS", -1.0), \
+                mock.patch.object(planner, "LAST_SECONDS", -1.0):
+            self.check()
