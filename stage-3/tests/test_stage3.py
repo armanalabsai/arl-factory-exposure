@@ -1,6 +1,7 @@
 """Stage 3: requirements, via, plans that move packages together, reading the past, upgrades."""
 import json
 import os
+import time
 import unittest
 from unittest import mock
 
@@ -394,16 +395,105 @@ class Bundles(Base):
                          [("d1", "api"), ("d1", "libz"), ("d1", "worker"),
                           ("d2", "api"), ("d2", "libz"), ("d2", "worker")])
 
-    def test_a_plan_out_of_search_time_still_holds_rule_three(self):
-        with mock.patch.object(planner, "SEARCH_SECONDS", 0), mock.patch.object(planner, "SEARCH_UNTIL", 0):
+    def test_a_plan_out_of_ordering_time_still_moves_what_the_requirements_force(self):
+        with mock.patch.object(planner, "ORDER_SECONDS", 0):
             moves = self.moves(self.plan(0, 3))
-        self.assertIn(moves, ([], [("api", "2.0.0"), ("libz", "1.1.0"), ("worker", "2.0.0")]))
+        self.assertEqual(moves, [("api", "2.0.0"), ("libz", "1.1.0"), ("worker", "2.0.0")])
 
     def test_a_plan_out_of_time_altogether_never_moves_libz_alone(self):
         with mock.patch.object(planner, "LAST_SECONDS", 0):
             moves = self.moves(self.plan(0, 3))
         if ("libz", "1.1.0") in moves:
             self.assertEqual(len(moves), 3)
+
+
+class Chains(Base):
+    """Packages that must move together are found however many they are."""
+
+    def setUp(self):
+        super().setUp()
+        self.api.reset({**FLEET, "deployments": [
+            {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS},
+            {"deployment_id": "d2", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS}]})
+
+    def chain(self, size, cyclic=False, deployments=("d1",)):
+        """p0..p(size-1): each release of p_i requires the same line of p_(i+1)."""
+        for i in range(size):
+            following = f"p{(i + 1) % size}" if cyclic or i + 1 < size else None
+            for first, last in (("1.0.0", "2.0.0"), ("2.0.0", "3.0.0")):
+                self.release(f"p{i}", first, requires=[needs(following, first, last)]
+                             if following else [])
+        self.advise("A1", "p0", "2.0.0", 0, severity=90)
+        for deployment_id in deployments:
+            self.scan(deployment_id, 0, **{f"p{i}": "1.0.0" for i in range(size)})
+
+    def moved(self, plan):
+        return sorted((u["deployment_id"], u["package"], u["version"]) for u in plan)
+
+    def test_a_chain_of_any_length_moves_whole_when_the_slots_allow(self):
+        for size in (13, 15, 20, 40):
+            for slots in (size, size + 5):
+                self.api.reset({**FLEET, "deployments": [
+                    {"deployment_id": "d1", "team_id": "t1", "criticality": 3,
+                     "windows": ALL_DAYS}]})
+                self.chain(size)
+                self.assertEqual(self.moved(self.plan(0, slots)),
+                                 sorted(("d1", f"p{i}", "2.0.0") for i in range(size)),
+                                 (size, slots))
+
+    def test_a_chain_with_one_slot_too_few_is_left_alone(self):
+        self.chain(13)
+        self.assertEqual(self.plan(0, 12), [])
+
+    def test_a_chain_that_closes_on_itself_moves_whole(self):
+        self.chain(15, cyclic=True)
+        self.assertEqual(len(self.plan(0, 15)), 15)
+
+    def fan_out(self):
+        """p0 needs q0..q9 and each q_i needs r_i, in their 2.0.0 releases."""
+        self.release("p0", "1.0.0")
+        self.release("p0", "2.0.0", requires=[needs(f"q{i}", "2.0.0", "3.0.0") for i in range(10)])
+        for i in range(10):
+            self.release(f"q{i}", "1.0.0")
+            self.release(f"q{i}", "2.0.0", requires=[needs(f"r{i}", "2.0.0", "3.0.0")])
+            self.release(f"r{i}", "1.0.0")
+            self.release(f"r{i}", "2.0.0")
+        self.advise("A1", "p0", "2.0.0", 0, severity=90)
+        names = ["p0"] + [f"{kind}{i}" for kind in "qr" for i in range(10)]
+        self.scan("d1", 0, **{name: "1.0.0" for name in names})
+
+    def test_one_package_that_needs_ten_that_each_need_one_moves_with_all_twenty_one(self):
+        for slots in (21, 30):
+            self.api.reset({**FLEET, "deployments": [
+                {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS}]})
+            self.fan_out()
+            self.assertEqual(len(self.plan(0, slots)), 21, slots)
+
+    def test_two_deployments_with_the_same_chain_share_its_slots(self):
+        self.chain(13, deployments=("d1", "d2"))
+        plan = self.plan(0, 13)
+        self.assertEqual(len(plan), 26)
+        self.assertEqual({u["deployment_id"] for u in plan}, {"d1", "d2"})
+
+
+class Volume(Base):
+    def test_a_full_fleet_with_dense_requirements_is_planned_in_under_a_second(self):
+        """150 deployments of 30 consecutive packages out of 100, every release but the first
+        requiring the next five packages."""
+        self.api.reset({**FLEET, "deployments": [
+            {"deployment_id": f"d{i:03}", "team_id": "t1", "criticality": 3, "windows": ALL_DAYS}
+            for i in range(150)]})
+        for package in range(100):
+            for version in range(12):
+                needed = [needs(f"p{(package + k) % 100:03}", "1.0.0", "3.0.0") for k in range(1, 6)]
+                self.release(f"p{package:03}", f"1.{version}.0", requires=needed if version else [])
+            self.advise(f"A{package:03}", f"p{package:03}", "1.1.0", 0, severity=50 + package % 40)
+        for i in range(150):
+            self.scan(f"d{i:03}", 0, **{f"p{(i + k) % 100:03}": "1.0.0" for k in range(30)})
+        began = time.monotonic()
+        upgrades = self.plan(0, 1000)
+        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertGreater(len(upgrades), 0)
 
 
 if __name__ == "__main__":

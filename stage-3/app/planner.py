@@ -19,15 +19,16 @@ PLAIN = "plain"
 # scarce, so an exposure left open today is likely to stay open past the next window too.
 # Chosen by measuring world_2 seeds 1-5 (total loss -11% against 0, flat from 4 to 7).
 HORIZON_PAD = 5
-# The search for the packages to move with an upgrade stops after this many steps. A request is
-# to be answered in a second, so a plan that has searched for SEARCH_SECONDS after its
-# deployments were read goes on with the upgrades that need no other moved with them, and one
-# that began LAST_SECONDS ago stops.
+# A request is to be answered in a second. Packages that must move with an upgrade are found by
+# following the requirements, which takes no clock and no depth cap (a requirement with one way
+# to be kept forces that move); only a real choice between ways is searched, for at most
+# SEARCH_STEPS choices per upgrade. The clock cuts two things, both measured from the start of
+# the plan: the ordering of upgrades by value (after ORDER_SECONDS the plan only completes: it
+# adds what can still be added) and the plan itself (after LAST_SECONDS), so a very large fleet
+# on a slow machine may leave a slot unused.
 SEARCH_STEPS = 200
-MOST_MOVES = 8
-SEARCH_SECONDS = 0.25
-SEARCH_UNTIL = 0.5
-LAST_SECONDS = 0.75
+ORDER_SECONDS = 0.3
+LAST_SECONDS = 0.6
 
 
 def avoided(deployment, advisory, due: int, day: int, days: int) -> int:
@@ -110,25 +111,26 @@ class Fleet:
             for need, rng in requires.get((pkg, key), ()):
                 self.moved.setdefault(need, []).append((pkg, rng))
 
-    def broken(self, extra: dict):
-        """A requirement that does not hold once `extra` (package -> version key) is carried out
+    def broken(self, extra: dict) -> list:
+        """The requirements that do not hold once `extra` (package -> version key) is carried out
         with what the plan moves, among those of a package in `extra` and those on one:
         (package, needed, range)."""
         keys, moves, requires = self.keys, self.moves, self.state.requires
+        found = []
         for pkg, key in extra.items():
             for need, rng in requires.get((pkg, key), ()):
                 have = extra[need] if need in extra else moves[need] if need in moves \
                     else keys.get(need)
                 if have is None or not holds(have, rng):
-                    return pkg, need, rng
+                    found.append((pkg, need, rng))
         for pkg, key in extra.items():
             for holder, rng in self.holders.get(pkg, ()):
                 if holder not in extra and holder not in moves and not holds(key, rng):
-                    return holder, pkg, rng
+                    found.append((holder, pkg, rng))
             for holder, rng in self.moved.get(pkg, ()):
                 if not holds(key, rng):
-                    return holder, pkg, rng
-        return None
+                    found.append((holder, pkg, rng))
+        return found
 
     def newer(self, pkg: tuple) -> list:
         """The releases of a package that is run, newer than the version run, not yanked."""
@@ -139,61 +141,88 @@ class Fleet:
 
     def repairs(self, extra: dict, bad: tuple) -> list:
         """The moves that could make a broken requirement hold: the needed package to a newer
-        version inside the range, or the package that requires it to a newer release; those
-        that settle it for good first."""
+        version inside the range, or the package that requires it to a newer release that needs
+        nothing of it or something its new version meets; those that need nothing first."""
         holder, need, rng = bad
         found = []
         if need in self.keys and need not in extra and need not in self.moves:
             found.extend((need, key) for key in self.newer(need) if holds(key, rng))
         if holder not in extra and holder not in self.moves:
             requires = self.state.requires
+            final = extra[need] if need in extra else self.moves.get(need, self.keys.get(need))
             settled, later = [], []
             for key in self.newer(holder):
-                asked = any(other == need for other, _ in requires.get((holder, key), ()))
-                (later if asked else settled).append((holder, key))
+                asked = [wanted for other, wanted in requires.get((holder, key), ()) if other == need]
+                if not asked:
+                    settled.append((holder, key))
+                elif final is not None and holds(final, asked[0]):
+                    later.append((holder, key))
             found.extend(settled)
             found.extend(later)
         return found
 
 
 class Search:
-    """The packages to move with one upgrade so that rule 3 allows it, fewest first."""
+    """The packages to move with one upgrade so that rule 3 allows it."""
 
     def __init__(self, planner, fleet):
         self.planner, self.fleet = planner, fleet
         self.steps = SEARCH_STEPS
-        self.cut = False               # a branch was cut for its depth
+        self.cut = False               # a branch was cut for its number of choices
         self.dear = False              # a branch was cut for what it would cost
         self.spent = False             # the search ran out of steps or time
 
     def find(self, pkg: tuple, key):
-        """The moves to add to the plan with `pkg` -> `key`, or None."""
-        for limit in range(1, MOST_MOVES + 1):
+        """The moves to add to the plan with `pkg` -> `key`, or None: first with the moves the
+        requirements force, then allowing one more choice between ways at a time."""
+        choices = 0
+        while True:
             self.cut = False
-            found = self.deepen({pkg: key}, limit)
+            found = self.grow({pkg: key}, choices)
             if found is not None or not self.cut or self.spent:
                 return found
-        return None
+            choices += 1
 
-    def deepen(self, extra: dict, limit: int):
-        """`extra`, grown by at most `limit` moves in all until rule 3 allows it, or None."""
-        self.steps -= 1
-        if self.steps < 0 or (len(extra) > 1 and not self.planner.searching()):
-            self.spent = True
-            return None
-        bad = self.fleet.broken(extra)
-        if bad is None:
-            return extra
-        if len(extra) >= limit:
+    def grow(self, extra: dict, choices: int):
+        """`extra`, grown by the forced moves and by at most `choices` moves chosen between
+        several ways, until rule 3 allows it, or None."""
+        extra = dict(extra)
+        while True:
+            bad = self.fleet.broken(extra)
+            if not bad:
+                return extra
+            if self.planner.last():
+                self.spent = True
+                return None
+            ways = None
+            for one in bad:
+                repairs = self.fleet.repairs(extra, one)
+                if not repairs:
+                    return None
+                if ways is None or len(repairs) < len(ways):
+                    ways = repairs
+                    if len(ways) == 1:
+                        break
+            if len(ways) > 1:
+                break
+            extra[ways[0][0]] = ways[0][1]
+            if not self.planner.fits(extra):
+                self.dear = True
+                return None
+        if choices == 0:
             self.cut = True
             return None
-        for pkg, key in self.fleet.repairs(extra, bad):
+        self.steps -= 1
+        if self.steps < 0:
+            self.spent = True
+            return None
+        for pkg, key in ways:
             grown = {**extra, pkg: key}
             if not self.planner.fits(grown):
                 self.dear = True
                 continue
-            found = self.deepen(grown, limit)
-            if found is not None:
+            found = self.grow(grown, choices - 1)
+            if found is not None or self.spent:
                 return found
         return None
 
@@ -221,16 +250,15 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         self.refused = {}              # (deployment id, package, key) -> deployment version
         self.dear = False              # whether the last upgrade tried was refused for its cost
         self.units = self.build_units()
-        self.search_until = min(monotonic() + SEARCH_SECONDS, self.began + SEARCH_UNTIL)
 
     @property
     def taken(self) -> int:
         """The slots the plan takes so far."""
         return self.plain + len(self.groups)
 
-    def searching(self) -> bool:
-        """Whether the plan may still search for packages to move together."""
-        return monotonic() < self.search_until
+    def ordering(self) -> bool:
+        """Whether the plan may still take upgrades in order of their value."""
+        return monotonic() < self.began + ORDER_SECONDS
 
     def last(self) -> bool:
         """Whether the plan has run for as long as it may."""
@@ -280,12 +308,14 @@ class Planner:  # pylint: disable=too-many-instance-attributes
     def run(self) -> None:
         """The upgrades worth the most first, then more until nothing can be added: a slot is
         left unused only when no set of upgrades of one deployment that rule 3 allows would
-        close an exposure."""
+        close an exposure (the clock cuts the first part, and the rest only at LAST_SECONDS)."""
         self.pick_by_value()
         progress = True
         while progress and not self.last():
             progress = False
             for unit in self.units:
+                if self.last():
+                    break
                 if not unit.done and self.retry(unit) and self.attempt(unit):
                     progress = True
 
@@ -304,7 +334,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             total = sum(value for value, _ in members if value > 0)
             if total > 0:
                 heapq.heappush(queue, (-total, next(order), group, members))
-        while queue and self.taken < self.slots and not self.last():
+        while queue and self.taken < self.slots and self.ordering():
             _, _, what, members = heapq.heappop(queue)
             if members is None:
                 if not what.done:
