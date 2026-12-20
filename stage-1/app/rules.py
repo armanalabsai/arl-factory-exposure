@@ -76,8 +76,9 @@ def require_version(value, field: str = "version") -> tuple:
 
 def require_windows(value) -> list:
     """A non-empty list of distinct integers from 0 to 6."""
-    if not isinstance(value, list) or not value or len(set(value)) != len(value) or \
-            not all(is_int(day) and 0 <= day <= 6 for day in value):
+    if not isinstance(value, list) or not value or \
+            not all(is_int(day) and 0 <= day <= 6 for day in value) or \
+            len(set(value)) != len(value):
         raise invalid("windows must be a non-empty list of distinct days 0 to 6")
     return list(value)
 

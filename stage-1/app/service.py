@@ -79,6 +79,8 @@ class Service:
                 return self.dispatch(method, path, url.query, headers, raw)
         except ApiError as refusal:
             return refusal.status, refusal.body()
+        except Exception:  # pylint: disable=broad-except
+            return 500, {"error": {"code": "internal_error", "message": "unexpected failure"}}
 
     def dispatch(self, method, path, query, headers, raw) -> tuple:
         """Route a request."""

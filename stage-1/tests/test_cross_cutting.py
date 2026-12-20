@@ -24,6 +24,11 @@ class Reset(Base):
         for bad in ({}, {**FLEET, "extra": 1}, {**FLEET, "feed_token": "ops"},
                     {**FLEET, "deployments": [{**FLEET["deployments"][0], "team_id": "zz"}]},
                     {**FLEET, "deployments": [{**FLEET["deployments"][0], "windows": [1, 1]}]},
+                    {**FLEET, "deployments": [{**FLEET["deployments"][0], "team_id": []}]},
+                    {**FLEET, "deployments": [{**FLEET["deployments"][0], "team_id": {}}]},
+                    {**FLEET, "teams": [{"team_id": ["t1"], "token": "a"}]},
+                    {**FLEET, "teams": [{"team_id": "t1", "token": ["a"]}]},
+                    {**FLEET, "deployments": [{**FLEET["deployments"][0], "deployment_id": []}]},
                     {**FLEET, "deployments": [{**FLEET["deployments"][0], "criticality": 6}]}):
             status, answer = self.api.call("POST", "/_test/reset", body=bad)
             self.assertEqual((status, answer["error"]["code"]), (422, "validation_failed"))

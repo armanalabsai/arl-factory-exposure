@@ -37,7 +37,7 @@ def check_reset(body) -> dict:
         rules.require_fields(one, ("deployment_id", "team_id", "criticality", "windows"),
                              what="deployment")
         deployment_ids.add(rules.require_ident(one["deployment_id"], "deployment_id"))
-        if one["team_id"] not in team_ids:
+        if rules.require_ident(one["team_id"], "team_id") not in team_ids:
             raise invalid("a deployment's team_id is not a listed team")
         rules.require_criticality(one["criticality"])
         rules.require_windows(one["windows"])
