@@ -132,9 +132,11 @@ class Fleet:
     """What one deployment runs and requires, and what the plan has moved of it so far, for
     checking that more upgrades are allowed with those."""
 
-    def __init__(self, state, deployment):
+    def __init__(self, state, deployment, needs=None):
         self.state = state
         self.keys = {pkg: version[0] for pkg, version in deployment.packages.items()}
+        self.have = frozenset(self.keys)
+        self.needs = {} if needs is None else needs   # (package, key) -> packages it requires, shared
         self.holders = {}              # package -> [(package that requires it, range)] as run
         for pkg, key in self.keys.items():
             for need, rng in state.requires.get((pkg, key), ()):
@@ -174,7 +176,11 @@ class Fleet:
     def lacks(self, pkg: tuple, key) -> bool:
         """Whether a release of `pkg` requires a package the deployment does not run: it can never
         be moved to, as plans only upgrade what is run."""
-        return any(need not in self.keys for need, _ in self.state.requires.get((pkg, key), ()))
+        wanted = self.needs.get((pkg, key))
+        if wanted is None:
+            wanted = self.needs[(pkg, key)] = frozenset(
+                need for need, _ in self.state.requires.get((pkg, key), ()))
+        return not wanted <= self.have
 
     def newer(self, pkg: tuple) -> list:
         """The releases of a package that is run, newer than the version run, not yanked."""
@@ -293,6 +299,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         self.plain = 0                 # slots taken by upgrades of plain packages
         self.version = {}              # deployment id -> number of upgrades it has in the plan
         self.fleets = {}
+        self.needs = {}                # shared by the fleets: what each release requires
         self.refused = {}              # (deployment id, package, key) -> deployment version
         self.dear = False              # whether the last upgrade tried was refused for its cost
         self.forced = False            # whether upgrades are tried with the forced moves only
@@ -369,7 +376,8 @@ class Planner:  # pylint: disable=too-many-instance-attributes
     def fleet(self, deployment_id: str) -> Fleet:
         """What a deployment runs and requires."""
         if deployment_id not in self.fleets:
-            self.fleets[deployment_id] = Fleet(self.state, self.state.deployments[deployment_id])
+            self.fleets[deployment_id] = Fleet(self.state, self.state.deployments[deployment_id],
+                                               self.needs)
         return self.fleets[deployment_id]
 
     def fits(self, extra: dict) -> bool:
@@ -463,6 +471,9 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         deployment_id = unit.deployment_id
         self.dear = False
         targets = list(reversed(unit.found))
+        fleet = self.fleet(deployment_id)
+        if unit.pkg not in fleet.moves:        # a release that needs what is not run is refused by `move`
+            targets = [one for one in targets if not fleet.lacks(unit.pkg, one[1])]
         free = [one for one in targets if one[0] >= 0 and (unit.pkg, one[1]) in self.groups]
         if self.taken >= self.slots:
             targets = free

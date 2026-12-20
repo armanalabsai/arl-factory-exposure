@@ -555,3 +555,26 @@ class ChoiceWithoutTime(unittest.TestCase):
         with mock.patch.object(planner, "ORDER_SECONDS", -1.0), \
                 mock.patch.object(planner, "LAST_SECONDS", -1.0):
             self.check()
+
+
+class PrunedCompletion(unittest.TestCase):
+    """A release that needs a package the deployment does not run is never tried: the plan is
+    the one without that shortcut."""
+
+    def test_a_release_needing_a_package_that_is_not_run_is_refused(self):
+        api = Client()
+        api.reset()
+        for package, version, needs in (("libz", "1.0.0", None), ("libz", "1.2.0", None),
+                                        ("libx", "1.0.0", None), ("app", "1.0.0", None),
+                                        ("app", "2.0.0", "libx")):
+            body = {"ecosystem": "wren", "package": package, "version": version, "day": 0}
+            if needs:
+                body["requires"] = [{"package": needs, "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}]
+            self.assertEqual(api.post("/releases", "feed", body)[0], 201)
+        api.post("/deployments/d3/scans", "scanner", {"day": 1, "packages": [
+            {"ecosystem": "wren", "package": "app", "version": "1.0.0"},
+            {"ecosystem": "wren", "package": "libz", "version": "1.0.0"}]})
+        state = api.service.state
+        fleet = planner.Planner(state, 2, 5).fleet("d3")
+        self.assertTrue(fleet.lacks(("wren", "app"), state.releases[("wren", "app")][-1]))
+        self.assertFalse(fleet.lacks(("wren", "libz"), state.releases[("wren", "libz")][-1]))
