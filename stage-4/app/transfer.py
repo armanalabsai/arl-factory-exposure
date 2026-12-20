@@ -6,8 +6,8 @@ from . import rules
 from .errors import invalid
 
 FORMAT = "exposure-service/4"
-OLDER = ("exposure-service/1", "exposure-service/2",   # exports of the earlier stages are taken over
-         "exposure-service/3")
+NO_HISTORY = ("exposure-service/1", "exposure-service/2")   # exports that keep no days to read
+OLDER = (*NO_HISTORY, "exposure-service/3")                  # exports of earlier stages are taken over
 
 
 def canonical(value) -> str:
@@ -59,10 +59,10 @@ def export_document(records: list) -> dict:
 
 
 def check_document(document) -> tuple:
-    """The records of an export document and whether an earlier stage's service exported it, or
-    `422 validation_failed`."""
+    """The records of an export document and the format of an earlier stage's service that
+    exported it (None for this stage's), or `422 validation_failed`."""
     rules.require_fields(document, ("format", "records", "checksum"), what="document")
     if document["format"] not in (*OLDER, FORMAT) or not isinstance(document["records"], list) \
             or document["checksum"] != digest(document["records"]):
         raise invalid("not a document this service exported")
-    return document["records"], document["format"] in OLDER
+    return document["records"], document["format"] if document["format"] in OLDER else None

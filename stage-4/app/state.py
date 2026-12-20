@@ -140,7 +140,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.then = {}             # (cutoff, deployment id, day) -> instances open at the end of day
         self.known = {}            # (cutoff, deployment id) -> instances as known then
         self.summed_then = {}      # (cutoff, day) -> summary of an earlier day
-        self.floor = 0             # the earliest day `as_of` may name
+        self.floor = 0             # the earliest day a scan or `known` may name
+        self.as_of_floor = 0       # the earliest day `as_of` may name
         self.plans = {}
         self.answers = {}          # (caller, idempotency key) -> (path, body text, status, body)
         self.safe = {}             # advisory id -> (release count, amendments, versions outside)
@@ -432,7 +433,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     def check_as_of(self, as_of) -> None:
         """An `as_of` that is not a day from the floor to the highest accepted day is refused."""
-        if as_of is not None and not self.floor <= as_of <= self.day:
+        if as_of is not None and not self.as_of_floor <= as_of <= self.day:
             raise invalid("as_of is a day from the first the service can show to the highest "
                           "accepted day")
 

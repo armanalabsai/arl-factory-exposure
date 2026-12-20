@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import dashboard, routes
 from .errors import ApiError, conflict, invalid, not_found
 from .state import State
-from .transfer import canonical, check_document, check_reset, export_document
+from .transfer import NO_HISTORY, canonical, check_document, check_reset, export_document
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,7 @@ def replay(records: list, strict: bool) -> State:
             continue
         if record["kind"] == "floor":
             state.floor = record["day"]
+            state.as_of_floor = record.get("as_of", record["day"])
             continue
         state.answers[(record["caller"], record["key"])] = (
             record["path"], canonical(record["body"]), record["status"], record["resp"])
@@ -175,9 +176,13 @@ class Service:
                 state = replay(records, strict=True)
             except Exception as bad:  # pylint: disable=broad-except
                 raise invalid("the document does not replay") from bad
-            if older:       # the days an earlier stage's service exported are not to be read past
+            if older:       # scans and `known` may not reach before the days the document records;
+                #             `as_of` may not either when that service kept no history of them
                 state.floor = state.day
-                records = [*records, {"kind": "floor", "day": state.day}]
+                if older in NO_HISTORY:
+                    state.as_of_floor = state.day
+                records = [*records, {"kind": "floor", "day": state.day,
+                                      "as_of": state.as_of_floor}]
         self.store.replace(records)
         self.records, self.state = list(records), state
         return 204, None

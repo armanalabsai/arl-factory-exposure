@@ -349,6 +349,55 @@ class Stalled(Base):
         self.assertEqual([one["deployment_id"] for one in plan], ["d2"])
 
 
+class FailedUpgrades(unittest.TestCase):
+    """A plan whose upgrades were not carried out: the next scan shows the old versions."""
+
+    def setUp(self):
+        self.api = Client()
+        self.api.reset()
+        wren = {"ecosystem": "wren"}
+
+        def release(package, version, requires=None):
+            body = {**wren, "package": package, "version": version, "day": 0}
+            if requires is not None:
+                body["requires"] = requires
+            self.assertEqual(self.api.post("/releases", "feed", body)[0], 201)
+
+        def needs(first, last):
+            return [{"package": "libz", "range": {"introduced": first, "fixed": last}}]
+        release("libz", "1.1.0")
+        release("libz", "1.2.0")
+        release("app", "1.0.0", needs("1.0.0", "1.2.0"))
+        release("app", "2.0.0", needs("1.2.0", "2.0.0"))
+        self.assertEqual(self.api.post("/advisories", "feed", {
+            **wren, "advisory_id": "A1", "package": "libz", "severity": 75, "likelihood": 10,
+            "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "day": 0})[0], 201)
+        self.running = [{**wren, "package": "app", "version": "1.0.0"},
+                        {**wren, "package": "libz", "version": "1.1.0"}]
+        self.scan(1)
+
+    def scan(self, day):
+        self.assertEqual(self.api.post("/deployments/d3/scans", "scanner", {
+            "day": day, "packages": self.running})[0], 200)
+
+    def plan(self, day):
+        status, body = self.api.post("/plans", "ops", {"day": day, "slots": 5})
+        self.assertEqual(status, 201, body)
+        return [(one["package"], one["version"]) for one in body["plan"]["upgrades"]]
+
+    def test_the_next_plan_moves_the_requiring_package_with_the_library_again(self):
+        together = [("app", "2.0.0"), ("libz", "1.2.0")]
+        self.assertEqual(self.plan(2), together)
+        self.scan(2)                       # nothing was carried out
+        self.assertEqual(self.api.get("/exposures")[1]["exposures"][0]["opened_day"], 1)
+        self.assertEqual(self.plan(3), together)
+        self.running = [{"ecosystem": "wren", "package": "app", "version": "2.0.0"},
+                        {"ecosystem": "wren", "package": "libz", "version": "1.2.0"}]
+        self.scan(3)
+        self.assertEqual(self.api.get("/exposures")[1]["exposures"], [])
+        self.assertEqual(self.plan(4), [])
+
+
 class Upgrades(Base):
     def build(self):
         self.api.advise("A1", 1)
@@ -382,6 +431,19 @@ class Upgrades(Base):
         self.assertEqual(before, [self.api.get(path) for path in (
             "/exposures", "/summary", "/exposures?as_of=3&known=6", "/advisories/A1")])
 
+    def test_a_document_of_stage_2_keeps_no_days_before_its_highest(self):
+        self.api.advise("A1", 1)
+        self.api.scan("d1", 8, libz="1.1.0")
+        document = {**self.api.get("/_test/export")[1], "format": "exposure-service/2"}
+        other = Client()
+        self.assertEqual(other.call("POST", "/_test/import", body=document)[0], 204)
+        self.assertEqual(other.get("/exposures?as_of=7")[0], 422)
+        self.assertEqual(other.get("/exposures?as_of=8")[0], 200)
+        again = Client()
+        self.assertEqual(again.call("POST", "/_test/import", body=other.get("/_test/export")[1])[0],
+                         204)
+        self.assertEqual(again.get("/exposures?as_of=7")[0], 422)
+
     def test_a_document_of_stage_3_is_taken_over_with_a_floor(self):
         self.api.advise("A1", 1)
         self.api.scan("d1", 8, libz="1.1.0")
@@ -390,6 +452,12 @@ class Upgrades(Base):
         other = Client()
         self.assertEqual(other.call("POST", "/_test/import", body=document)[0], 204)
         self.assertEqual(self.code(other.scan("d1", 7, libz="1.0.0")), (409, "stale_time"))
+        for day in range(0, 9):         # the history a stage-3 service kept is still read
+            self.assertEqual(other.get(f"/exposures?as_of={day}")[0], 200, day)
+            self.assertEqual(other.get(f"/summary?as_of={day}")[0], 200, day)
+            self.assertEqual(other.get(f"/exposures?as_of={day}"),
+                             self.api.get(f"/exposures?as_of={day}"), day)
+        self.assertEqual(other.get("/exposures?as_of=9")[0], 422)
         self.assertEqual(other.scan("d1", 8, libz="1.0.0")[0], 200)
         self.assertEqual(other.get("/summary?as_of=8&known=7")[0], 422)
         self.assertEqual(other.get("/summary?as_of=8&known=8")[0], 200)
