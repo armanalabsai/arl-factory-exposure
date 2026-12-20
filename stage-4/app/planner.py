@@ -205,8 +205,9 @@ class Fleet:
 class Search:
     """The packages to move with one upgrade so that rule 3 allows it."""
 
-    def __init__(self, planner, fleet):
+    def __init__(self, planner, fleet, forced: bool = False):
         self.planner, self.fleet = planner, fleet
+        self.forced = forced           # only the moves the requirements force, and no clock
         self.steps = SEARCH_STEPS
         self.cut = False               # a branch was cut for its number of choices
         self.dear = False              # a branch was cut for what it would cost
@@ -219,7 +220,7 @@ class Search:
         while True:
             self.cut = False
             found = self.grow({pkg: key}, choices)
-            if found is not None or not self.cut or self.spent:
+            if found is not None or not self.cut or self.spent or self.forced:
                 return found
             choices += 1
 
@@ -231,7 +232,7 @@ class Search:
             bad = self.fleet.broken(extra)
             if not bad:
                 return extra
-            if self.planner.last():
+            if not self.forced and self.planner.last():
                 self.spent = True
                 return None
             ways = None
@@ -274,6 +275,7 @@ class Unit:  # pylint: disable=too-few-public-methods
         self.deployment_id, self.pkg, self.found = deployment_id, pkg, found
         self.done = False
         self.seen = None               # (deployment version, groups version) of the last failure
+        self.seen_forced = None        # the same for a failure when only forced moves were tried
         self.dear = False              # whether that failure was for what the move would cost
 
 
@@ -289,6 +291,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         self.fleets = {}
         self.refused = {}              # (deployment id, package, key) -> deployment version
         self.dear = False              # whether the last upgrade tried was refused for its cost
+        self.forced = False            # whether upgrades are tried with the forced moves only
         self.units = self.build_units()
 
     @property
@@ -371,14 +374,24 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         left unused only when no set of upgrades of one deployment that rule 3 allows would
         close an exposure (the clock cuts the first part, and the rest only at LAST_SECONDS)."""
         self.pick_by_value()
+        self.complete(True)
+        self.complete(False)
+
+    def complete(self, forced: bool) -> None:
+        """Add upgrades while slots remain and some can be added. With `forced` only upgrades
+        whose requirements force every other move are tried, which takes little work, so the
+        clock does not cut it: a slot is left unused only when closing an exposure takes a
+        choice between ways, which the pass that follows may cut by the clock."""
+        self.forced = forced
         progress = True
-        while progress and not self.last():
+        while progress and (forced or not self.last()):
             progress = False
             for unit in self.units:
-                if self.last():
+                if not forced and self.last():
                     break
                 if not unit.done and self.retry(unit) and self.attempt(unit):
                     progress = True
+        self.forced = False
 
     def pick_by_value(self) -> None:
         """Take the upgrades in order of the weight they avoid. A version of a package outside
@@ -417,9 +430,10 @@ class Planner:  # pylint: disable=too-many-instance-attributes
 
     def retry(self, unit: Unit) -> bool:
         """Whether something has changed since `unit` last failed to be added."""
-        if unit.seen is None:
+        seen = unit.seen_forced if self.forced else unit.seen
+        if seen is None:
             return True
-        deployment_version, groups_version = unit.seen
+        deployment_version, groups_version = seen
         return deployment_version != self.version.get(unit.deployment_id, 0) or (
             unit.dear and groups_version != len(self.groups))
 
@@ -438,7 +452,11 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         for value, key in targets:
             if self.move(unit, key, value):
                 return True
-        unit.seen = (self.version.get(deployment_id, 0), len(self.groups))
+        seen = (self.version.get(deployment_id, 0), len(self.groups))
+        if self.forced:
+            unit.seen_forced = seen
+        else:
+            unit.seen = seen
         unit.dear = self.dear or self.taken >= self.slots
         return False
 
@@ -460,11 +478,11 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         version = self.version.get(deployment_id, 0)
         if self.refused.get(token) == version:
             return False
-        search = Search(self, fleet)
+        search = Search(self, fleet, self.forced)
         found = search.find(unit.pkg, key)
         self.dear = self.dear or search.dear
         if found is None or (full and not self.costs_nothing(found)):
-            if not search.dear and not search.spent and found is None:
+            if not search.dear and not search.spent and found is None and not search.cut:
                 self.refused[token] = version
             return False
         self.add(deployment_id, found)

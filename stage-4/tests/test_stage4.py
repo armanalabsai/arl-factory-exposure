@@ -1,6 +1,7 @@
 """Stage 4: amendments and withdrawals, exploits found late, late scans, reading what was known,
 accepted risk and upgrades from stage 3."""
 import unittest
+from unittest import mock
 
 from app import planner
 
@@ -477,3 +478,37 @@ class Upgrades(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlansWithoutTime(FailedUpgrades):
+    """Rule 4 does not depend on the clock: with no time at all the plan still uses its slots."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("ORDER_SECONDS", "LAST_SECONDS"):
+            patch = mock.patch.object(planner, name, 0.0)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_library_and_the_package_requiring_it_are_still_planned_together(self):
+        self.assertEqual(self.plan(2), [("app", "2.0.0"), ("libz", "1.2.0")])
+
+
+class FleetPlannedWithoutTime(unittest.TestCase):
+    def test_every_slot_is_used_when_that_many_exposures_can_be_closed(self):
+        fleet = {"teams": [{"team_id": "t1", "token": "tok-t1"}],
+                 "deployments": [{"deployment_id": f"d{n}", "team_id": "t1", "criticality": 1 + n % 5,
+                                  "windows": [0, 1, 2, 3, 4, 5, 6]} for n in range(40)],
+                 "feed_token": "feed", "scanner_token": "scanner", "ops_token": "ops"}
+        api = Client()
+        api.reset(fleet)
+        for version in ("1.0.0", "1.2.0"):
+            api.release(version)
+        api.advise("A1", 0)
+        for n in range(40):
+            api.scan(f"d{n}", 1, libz="1.0.0")
+        with mock.patch.object(planner, "ORDER_SECONDS", 0.0), \
+                mock.patch.object(planner, "LAST_SECONDS", 0.0):
+            status, body = api.post("/plans", "ops", {"day": 2, "slots": 18})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(len(body["plan"]["upgrades"]), 18)
