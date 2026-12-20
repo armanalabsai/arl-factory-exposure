@@ -493,7 +493,10 @@ class Volume(Base):
         began = time.monotonic()
         upgrades = self.plan(0, 1000)
         self.assertLess(time.monotonic() - began, 1.0)
-        self.assertGreater(len(upgrades), 0)
+        # the last five packages of a run need packages the deployment does not run: the other
+        # twenty-five of each deployment all move, in one slot per package and version
+        self.assertEqual(len(upgrades), 150 * 25)
+        self.assertEqual(len({(one["package"], one["version"]) for one in upgrades}), 100)
 
 
 if __name__ == "__main__":

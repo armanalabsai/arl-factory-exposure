@@ -40,13 +40,12 @@ def avoided(deployment, advisory, due: int, day: int, days: int) -> int:
             (days - late + rules.OVERDUE_FACTOR * late))
 
 
-def options(state, deployment, pkg: tuple, rows: list, day: int, days: int) -> list:
-    """The releases of `pkg` that the deployment could move to and that close at least one of
-    the exposures in `rows` ((advisory, fix-by day) pairs), as (value, version key), the best
-    last. The value is the weight avoided by the exposures the release closes, net of the
-    exposures it would open; of equals the newest is last, as it is the likeliest to stay
-    outside future ranges. Yanked releases are left out."""
-    released = state.releases[pkg]
+def worth(state, deployment, pkg: tuple, rows: list, day: int, days: int) -> list:
+    """The releases of `pkg` that close at least one of the exposures in `rows` ((advisory,
+    fix-by day) pairs) of a deployment, as (version key, value), oldest first. The value is the
+    weight avoided by the exposures the release closes, net of the exposures it would open.
+    Yanked releases are left out. It is the same for every deployment that holds the same
+    exposures of a package, whatever version it runs."""
     held = {advisory.advisory_id for advisory, _ in rows}
     gains = [(state.safe_set(advisory), avoided(deployment, advisory, due, day, days))
              for advisory, due in rows]
@@ -56,7 +55,7 @@ def options(state, deployment, pkg: tuple, rows: list, day: int, days: int) -> l
     opened = sum(cost for _, cost in costs)
     yanked = state.yanked
     found = []
-    for key in released[bisect_right(released, deployment.packages[pkg][0]):]:
+    for key in state.releases[pkg]:
         if yanked and (*pkg, key) in yanked:
             continue
         closes, closed = False, 0
@@ -68,9 +67,16 @@ def options(state, deployment, pkg: tuple, rows: list, day: int, days: int) -> l
             for safe, cost in costs:
                 if key in safe:
                     kept += cost
-            found.append((closed - (opened - kept), key))
-    found.sort()
+            found.append((key, closed - (opened - kept)))
     return found
+
+
+def options(deployment, pkg: tuple, table: list) -> list:
+    """The releases in `table` (see `worth`) that the deployment could move to, as (value,
+    version key), the best last; of equals the newest is last, as it is the likeliest to stay
+    outside future ranges."""
+    low = deployment.packages[pkg][0]
+    return sorted((value, key) for key, value in table if key > low)
 
 
 def wait_after(deployment, day: int) -> int:
@@ -131,6 +137,11 @@ class Fleet:
                 if not holds(key, rng):
                     found.append((holder, pkg, rng))
         return found
+
+    def lacks(self, pkg: tuple, key) -> bool:
+        """Whether a release of `pkg` requires a package the deployment does not run: it can never
+        be moved to, as plans only upgrade what is run."""
+        return any(need not in self.keys for need, _ in self.state.requires.get((pkg, key), ()))
 
     def newer(self, pkg: tuple) -> list:
         """The releases of a package that is run, newer than the version run, not yanked."""
@@ -266,7 +277,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
 
     def build_units(self) -> list:
         """Every (deployment, package) that today's plan may upgrade, the most valuable first."""
-        units = []
+        units, tables, seen = [], {}, {}
         state, day = self.state, self.day
         for deployment_id in state.order:
             deployment = state.deployments[deployment_id]
@@ -278,7 +289,15 @@ class Planner:  # pylint: disable=too-many-instance-attributes
                 advisory = state.advisories[advisory_id]
                 by_package.setdefault(advisory.pkg, []).append((advisory, due))
             for pkg, rows in by_package.items():
-                found = options(state, deployment, pkg, rows, day, wait)
+                # deployments in the same case share the answer, and the list that holds it
+                held = (pkg, deployment.criticality, wait,
+                        tuple((advisory.advisory_id, due) for advisory, due in rows))
+                case = (held, deployment.packages[pkg][0])
+                if case not in seen:
+                    if held not in tables:
+                        tables[held] = worth(state, deployment, pkg, rows, day, wait)
+                    seen[case] = options(deployment, pkg, tables[held])
+                found = seen[case]
                 if found:
                     units.append(Unit(deployment_id, pkg, found))
         units.sort(key=lambda unit: (-unit.found[-1][0], unit.deployment_id, unit.pkg))
@@ -322,16 +341,18 @@ class Planner:  # pylint: disable=too-many-instance-attributes
     def pick_by_value(self) -> None:
         """Take the upgrades in order of the weight they avoid. A version of a package outside
         plain shares its slot among the deployments that move to it, so those count together."""
-        queue, order, groups = [], count(), {}
+        queue, order, groups, cases = [], count(), {}, {}
         for unit in self.units:
             if unit.pkg[0] == PLAIN:
                 if unit.found[-1][0] > 0:
                     heapq.heappush(queue, (-unit.found[-1][0], next(order), unit, None))
             else:
-                for value, key in unit.found:
-                    groups.setdefault((unit.pkg, key), []).append((value, unit))
+                cases.setdefault(id(unit.found), (unit.pkg, unit.found, []))[2].append(unit)
+        for pkg, found, units in cases.values():
+            for value, key in found:
+                groups.setdefault((pkg, key), []).append((value, units))
         for group, members in groups.items():
-            total = sum(value for value, _ in members if value > 0)
+            total = sum(value * len(units) for value, units in members if value > 0)
             if total > 0:
                 heapq.heappush(queue, (-total, next(order), group, members))
         while queue and self.taken < self.slots and self.ordering():
@@ -340,12 +361,13 @@ class Planner:  # pylint: disable=too-many-instance-attributes
                 if not what.done:
                     self.attempt(what)
                 continue
-            live = [(value, unit) for value, unit in members if not unit.done and value > 0]
+            live = [(value, unit) for value, units in members if value > 0
+                    for unit in units if not unit.done]
             total = sum(value for value, _ in live)
             if total <= 0:
                 continue
             if queue and -queue[0][0] > total:
-                heapq.heappush(queue, (-total, next(order), what, live))
+                heapq.heappush(queue, (-total, next(order), what, [(value, [unit]) for value, unit in live]))
                 continue
             for value, unit in sorted(live, key=lambda one: -one[0]):
                 if not unit.done:
@@ -387,7 +409,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             unit.done = True
             return False
         full = self.taken >= self.slots
-        if full and value <= 0:
+        if full and value <= 0 or fleet.lacks(unit.pkg, key):
             return False
         if not self.fits({unit.pkg: key}):
             self.dear = True
