@@ -108,8 +108,8 @@ def stalled_teams(state, day: int) -> set:
     planned, carried = {}, {}
     for one in state.plans[max(earlier)]["upgrades"]:
         deployment = state.deployments[one["deployment_id"]]
-        pkg = (one["ecosystem"], one["package"])
-        wanted = next((key for key, text in state.texts[pkg].items()
+        pkg = (one.get("ecosystem", PLAIN), one["package"])   # a stage-1 plan names no ecosystem
+        wanted = next((key for key, text in state.texts.get(pkg, {}).items()
                        if text == one["version"]), None)
         running = deployment.packages.get(pkg)
         planned[deployment.team_id] = planned.get(deployment.team_id, 0) + 1
