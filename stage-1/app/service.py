@@ -3,6 +3,7 @@ import json
 import os
 import threading
 from dataclasses import dataclass
+from functools import partial
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import routes
@@ -27,13 +28,14 @@ class Caller:
         return self.ident.partition(":")[2] or None
 
 
-def apply(state: State, route, caller: Caller, target, data: dict) -> tuple:
-    """Run an accepted request on `state`: the stale-time check, then the work. A refusal is
-    an answer like any other. The day rises only with a 200 or 201."""
+def apply(state: State, route, caller: Caller, target, data: dict, run=None) -> tuple:
+    """Run an accepted request on `state`: the stale-time check, then the work (`run`, by
+    default the route's). A refusal is an answer like any other. The day rises only with a
+    200 or 201."""
     try:
         if data["day"] < state.day:
             raise conflict("stale_time", "the day is older than the highest accepted day")
-        status, body = route.run(state, caller, target, data)
+        status, body = (run or route.run)(state, caller, target, data)
     except ApiError as refusal:
         return refusal.status, refusal.body()
     state.day = max(state.day, data["day"])
@@ -55,7 +57,8 @@ def replay(records: list, strict: bool) -> State:
             route, ids = routes.find("POST", record["path"])
             caller = Caller(record["caller"])
             target = route.bind(state, caller, ids, {})
-            answer = apply(state, route, caller, target, route.validate(record["body"]))
+            run = route.restore and partial(route.restore, answer=record["resp"])
+            answer = apply(state, route, caller, target, route.validate(record["body"]), run)
             if strict and answer != (record["status"], record["resp"]):
                 raise ValueError("a record leads to another answer")
     return state

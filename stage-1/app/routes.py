@@ -18,6 +18,7 @@ class Route:  # pylint: disable=too-many-instance-attributes
     validate: Callable
     run: Callable
     mutating: bool = False
+    restore: Callable = None     # when set, a replay takes the recorded answer instead of `run`
 
 
 def advisory_view(advisory: Advisory) -> dict:
@@ -221,6 +222,14 @@ def run_plan(state, _caller, _target, data):
     return 201, {"plan": plan}
 
 
+def restore_plan(state, _caller, _target, data, answer):
+    """A recorded plan again: only the day is taken, the upgrades stay as they were answered."""
+    if data["day"] in state.plans:
+        raise conflict("already_planned", "that day has a plan")
+    state.plans[data["day"]] = answer["plan"]
+    return 201, answer
+
+
 def run_summary(state, _caller, _target, _data):
     """GET /summary."""
     return 200, state.summary()
@@ -267,7 +276,7 @@ ROUTES = (
     Route("POST", ("deployments", "{id}", "changes"), ("ops",), bind_deployment, check_change,
           run_change, True),
     Route("GET", ("exposures",), ("ops", "team"), bind_exposures, check_exposures, run_exposures),
-    Route("POST", ("plans",), ("ops",), nothing, check_plan, run_plan, True),
+    Route("POST", ("plans",), ("ops",), nothing, check_plan, run_plan, True, restore_plan),
     Route("GET", ("summary",), ("ops",), nothing, no_input, run_summary),
     Route("POST", ("tokens",), ("ops",), nothing, check_token, run_token, True),
 )

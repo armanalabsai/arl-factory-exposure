@@ -2,6 +2,8 @@
 import copy
 import unittest
 
+from app.service import replay
+from app.transfer import export_document
 from tests.support import FLEET, Client
 
 
@@ -202,6 +204,20 @@ class Transfer(Base):
         for bad in ({}, [], {"format": "x"}, forged, {**document, "checksum": "0"}):
             self.assertEqual(self.api.call("POST", "/_test/import", body=bad)[0], 422)
         self.assertEqual(self.api.get("/summary")[1]["open_exposures"], 1)
+
+    def test_a_day_planned_twice_in_a_document_is_refused(self):
+        self.played(self.api)
+        document = self.api.call("GET", "/_test/export")[1]
+        records = document["records"] + [{**document["records"][-1], "key": "again"}]
+        twice = export_document(records)
+        self.assertEqual(self.api.call("POST", "/_test/import", body=twice)[0], 422)
+        self.assertEqual(self.api.get("/summary")[1]["open_exposures"], 1)
+
+    def test_a_replay_keeps_the_recorded_plan(self):
+        self.played(self.api)
+        records = self.api.call("GET", "/_test/export")[1]["records"]
+        self.assertEqual(replay(records, strict=True).plans[7]["upgrades"],
+                         records[-1]["resp"]["plan"]["upgrades"])
 
 
 if __name__ == "__main__":
