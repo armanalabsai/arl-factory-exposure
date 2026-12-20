@@ -97,7 +97,9 @@ class Service:
         """Route a request."""
         if path == "/health" and method == "GET":
             return 200, {"status": "ok"}
-        if path == "/dashboard" and method == "GET":
+        if path == "/dashboard":
+            if method != "GET":
+                raise ApiError(405, "method_not_allowed", "that method is not allowed here")
             return 200, Page("text/html; charset=utf-8", dashboard.PAGE)
         if path.startswith("/_test/"):
             return self.test_endpoint(method, path, raw)
