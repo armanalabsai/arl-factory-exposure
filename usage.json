@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\PROJELER\\hackathon-kit",
+  "sessions": 3,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 4146,
+      "cache_write": 7378110,
+      "cache_read": 495281858,
+      "output": 1593994,
+      "first": "2026-12-20T09:05:56.834Z",
+      "last": "2026-12-20T18:02:55.824Z",
+      "sessions": 3
+    }
+  }
+}
