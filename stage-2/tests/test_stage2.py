@@ -205,6 +205,16 @@ class Plans(Base):
         self.assertEqual(len(self.plan(1, 3)), 2)  # day 1 is in the windows of d3 only
         self.assertEqual(self.api.get("/summary")[1]["day"], 1)
 
+    def test_an_exposure_is_valued_over_the_wait_to_the_next_window_and_some_days_more(self):
+        # d1 is upgraded on day 0 only (next window in 7 days), d3 on every day (next in 1).
+        # Over 7 and 1 days the criticality-3 severity-10 exposure is worth 210 against 100;
+        # over 12 and 6 days it is worth 360 against 600, so the one slot goes to d3.
+        for package, severity, deployment_id in (("libz", 10, "d1"), ("libq", 100, "d3")):
+            self.release("plain", package, "1.0.0", "2.0.0")
+            self.advise(f"A-{package}", "plain", package, "2.0.0", severity=severity)
+            self.scan(deployment_id, ("plain", package, "1.0.0"))
+        self.assertEqual(self.plan(0, 1), [("d3", "plain", "libq", "2.0.0")])
+
     def test_slots_never_exceeded(self):
         self.release("plain", "libz", "1.0.0", "2.0.0")
         self.release("crane", "libz", "1.0", "2.0")
