@@ -176,13 +176,36 @@ class Plans(Base):
         self.assertEqual(status, 201, answer)
         return answer["plan"]
 
-    def test_the_oldest_safe_version_for_the_heaviest_exposure_first(self):
+    def test_the_newest_of_the_versions_that_close_the_same_is_chosen(self):
+        self.api.advise("A1", 0, ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}], severity=50)
+        self.api.scan("d1", 0, libz="1.0.0")
+        self.assertEqual(self.plan(7, 1)["upgrades"], [
+            {"deployment_id": "d1", "package": "libz", "version": "1.3.0"}])
+
+    def test_a_version_inside_another_advisorys_range_is_avoided(self):
+        self.api.advise("A1", 0, ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}], severity=50)
+        self.api.advise("A2", 0, ranges=[{"introduced": "1.3.0", "fixed": None}], severity=90)
+        self.api.scan("d1", 0, libz="1.0.0")
+        self.assertEqual(self.plan(7, 1)["upgrades"][0]["version"], "1.2.0")
+
+    def test_the_version_that_closes_more_weight_is_chosen(self):
+        self.api.advise("A1", 0, ranges=[{"introduced": "1.0.0", "fixed": "1.1.0"}], severity=50)
+        self.api.advise("A2", 0, ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}], severity=50)
+        self.api.advise("A3", 0, ranges=[{"introduced": "1.3.0", "fixed": None}], severity=40)
+        self.api.scan("d1", 0, libz="1.0.0")
+        self.assertEqual(self.plan(7, 1)["upgrades"][0]["version"], "1.2.0")
+
+    def test_the_slot_goes_to_the_weight_that_waits_longest(self):
         self.api.advise("A1", 0, ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}], severity=50)
         self.api.scan("d1", 0, libz="1.0.0")
         self.api.scan("d3", 0, libz="1.0.0")
-        plan = self.plan(7, 1)
-        self.assertEqual(plan, {"day": 7, "slots": 1, "upgrades": [
-            {"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]})
+        self.api.post("/deployments/d3/changes", "ops", {"day": 0, "criticality": 5})
+        self.assertEqual([u["deployment_id"] for u in self.plan(7, 1)["upgrades"]], ["d1"])
+
+    def test_an_exposure_of_no_weight_still_fills_a_slot(self):
+        self.api.advise("A1", 0, ranges=[{"introduced": "1.0.0", "fixed": "1.2.0"}], severity=0)
+        self.api.scan("d1", 0, libz="1.0.0")
+        self.assertEqual(len(self.plan(7, 5)["upgrades"]), 1)
 
     def test_windows_slots_and_one_upgrade_per_pair(self):
         self.api.advise("A1", 0)

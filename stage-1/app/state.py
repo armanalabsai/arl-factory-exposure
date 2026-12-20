@@ -206,12 +206,12 @@ class State:  # pylint: disable=too-many-instance-attributes
                                                advisory.exploited_day, due, self.day)
         return {"day": self.day, **counts}
 
-    def safe_versions(self, advisory: Advisory) -> list:
+    def safe_set(self, advisory: Advisory) -> frozenset:
         """Released versions of the advisory's package that lie outside all of its ranges."""
         released = self.releases.get(advisory.package, [])
         cached = self.safe.get(advisory.advisory_id)
         if cached is None or cached[0] != len(released):
-            cached = (len(released), [v for v in released
-                                      if not rules.inside(v, advisory.ranges)])
+            cached = (len(released), frozenset(v for v in released
+                                               if not rules.inside(v, advisory.ranges)))
             self.safe[advisory.advisory_id] = cached
         return cached[1]
