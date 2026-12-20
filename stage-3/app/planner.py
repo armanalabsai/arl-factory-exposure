@@ -19,11 +19,15 @@ PLAIN = "plain"
 # scarce, so an exposure left open today is likely to stay open past the next window too.
 # Chosen by measuring world_2 seeds 1-5 (total loss -11% against 0, flat from 4 to 7).
 HORIZON_PAD = 5
-# The search for the packages to move with an upgrade stops after this many steps, and the plan
-# stops searching this many seconds after it began, as a request is to be answered in a second.
+# The search for the packages to move with an upgrade stops after this many steps. A request is
+# to be answered in a second, so a plan that has searched for SEARCH_SECONDS after its
+# deployments were read goes on with the upgrades that need no other moved with them, and one
+# that began LAST_SECONDS ago stops.
 SEARCH_STEPS = 200
 MOST_MOVES = 8
-SEARCH_SECONDS = 0.55
+SEARCH_SECONDS = 0.25
+SEARCH_UNTIL = 0.5
+LAST_SECONDS = 0.75
 
 
 def avoided(deployment, advisory, due: int, day: int, days: int) -> int:
@@ -174,7 +178,7 @@ class Search:
     def deepen(self, extra: dict, limit: int):
         """`extra`, grown by at most `limit` moves in all until rule 3 allows it, or None."""
         self.steps -= 1
-        if self.steps < 0 or self.planner.late():
+        if self.steps < 0 or (len(extra) > 1 and not self.planner.searching()):
             self.spent = True
             return None
         bad = self.fleet.broken(extra)
@@ -209,7 +213,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
 
     def __init__(self, state, day: int, slots: int):
         self.state, self.day, self.slots = state, day, slots
-        self.stop = monotonic() + SEARCH_SECONDS
+        self.began = monotonic()
         self.groups = {}               # (package, key) of a shared slot -> upgrades in it
         self.plain = 0                 # slots taken by upgrades of plain packages
         self.version = {}              # deployment id -> number of upgrades it has in the plan
@@ -217,15 +221,20 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         self.refused = {}              # (deployment id, package, key) -> deployment version
         self.dear = False              # whether the last upgrade tried was refused for its cost
         self.units = self.build_units()
+        self.search_until = min(monotonic() + SEARCH_SECONDS, self.began + SEARCH_UNTIL)
 
     @property
     def taken(self) -> int:
         """The slots the plan takes so far."""
         return self.plain + len(self.groups)
 
-    def late(self) -> bool:
-        """Whether the plan has searched for as long as it may."""
-        return monotonic() > self.stop
+    def searching(self) -> bool:
+        """Whether the plan may still search for packages to move together."""
+        return monotonic() < self.search_until
+
+    def last(self) -> bool:
+        """Whether the plan has run for as long as it may."""
+        return monotonic() > self.began + LAST_SECONDS
 
     def build_units(self) -> list:
         """Every (deployment, package) that today's plan may upgrade, the most valuable first."""
@@ -274,7 +283,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
         close an exposure."""
         self.pick_by_value()
         progress = True
-        while progress and not self.late():
+        while progress and not self.last():
             progress = False
             for unit in self.units:
                 if not unit.done and self.retry(unit) and self.attempt(unit):
@@ -295,7 +304,7 @@ class Planner:  # pylint: disable=too-many-instance-attributes
             total = sum(value for value, _ in members if value > 0)
             if total > 0:
                 heapq.heappush(queue, (-total, next(order), group, members))
-        while queue and self.taken < self.slots and not self.late():
+        while queue and self.taken < self.slots and not self.last():
             _, _, what, members = heapq.heappop(queue)
             if members is None:
                 if not what.done:

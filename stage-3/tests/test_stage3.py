@@ -2,7 +2,9 @@
 import json
 import os
 import unittest
+from unittest import mock
 
+from app import planner
 from tests.support import FLEET, Client
 
 HERE = os.path.dirname(__file__)
@@ -391,6 +393,17 @@ class Bundles(Base):
         self.assertEqual(sorted((u["deployment_id"], u["package"]) for u in upgrades),
                          [("d1", "api"), ("d1", "libz"), ("d1", "worker"),
                           ("d2", "api"), ("d2", "libz"), ("d2", "worker")])
+
+    def test_a_plan_out_of_search_time_still_holds_rule_three(self):
+        with mock.patch.object(planner, "SEARCH_SECONDS", 0), mock.patch.object(planner, "SEARCH_UNTIL", 0):
+            moves = self.moves(self.plan(0, 3))
+        self.assertIn(moves, ([], [("api", "2.0.0"), ("libz", "1.1.0"), ("worker", "2.0.0")]))
+
+    def test_a_plan_out_of_time_altogether_never_moves_libz_alone(self):
+        with mock.patch.object(planner, "LAST_SECONDS", 0):
+            moves = self.moves(self.plan(0, 3))
+        if ("libz", "1.1.0") in moves:
+            self.assertEqual(len(moves), 3)
 
 
 if __name__ == "__main__":
